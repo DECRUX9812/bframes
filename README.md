@@ -114,7 +114,7 @@ from Blood; the same pipeline can be called directly: `render_range`, `still_ppm
 | **It's written in Blood.** | `launch.main` → `examples/launch/` | `out/launch.mp4` (46 s, 1920×1080@30) | launch film: the Drop, ECG pulse, "NO EDITOR. NO TIMELINE. NO AFTER EFFECTS. JUST BLOOD.", capability cards, *RENDERED BY BLOOD.*, dual-launch end card with **Bob, rebuilt in Blood.**, tagline *"Make something that bleeds."*; score `out/launch_score.wav` + narrator stems in `assets/voice/` mixed into `out/launch_audio.wav` |
 | **bframes — features** | `features.main` → `examples/features/` | `out/features.mp4` (24 s, 1920×1080@30) | typography, easing curves, geometry compositing, audio-reactive bars, end card — own synthesized soundtrack (120 BPM D minor) |
 | **hello** (fframes port) | `hello.main` → `examples/hello/` | `out/hello.mp4` (10 s, 1920×1080@30) | faithful port of the fframes hello-world example |
-| **Bob — rebuilt in Blood** | `bobfilm.main` → `examples/bobfilm/` | `out/bob.mp4` (27.6 s, 1920×1080@30) | companion launch film: the sibling `bob-blood` project's path-traced renders (V8 engine, studio product, gear train, teapot, guitar, sneaker, lamp, skyline, materials) framed in a dark gallery, with its own Blood score + narrator |
+| **Bob — rebuilt in Blood** | `bobfilm.main` → `examples/bobfilm/` | `out/bob.mp4` (27.6 s, 1920×1080@30) | companion launch film: the sibling `bob-blood` project's Blood-rendered, path-traced models (V8 engine, studio product, gear train, teapot, guitar, sneaker, lamp, skyline, material spheres) framed in a dark gallery, with its own Blood score + narrator |
 
 Posters / contact sheets: `out/launch_poster.png`, `out/launch_poster_just_blood.jpg`,
 `out/launch_poster_endcard.jpg`, `out/launch_contact.jpg`, `out/features_poster.png`,
@@ -168,5 +168,9 @@ written to fail safely (error results or no-ops) rather than trap.
 ## Credits
 
 Inspired by [fframes](https://github.com/dmtrKovalenko/fframes) by Dmitriy Kovalenko.
-Built in [Blood](https://github.com/anomalyco/blood) 0.0.19. Companion launch:
-**Bob, rebuilt in Blood** (`bob-blood`).
+Built in [Blood](https://github.com/anomalyco/blood) 0.0.19.
+
+**Companion launch — Bob, rebuilt in Blood** (`bob-blood`): the 1.16 MB 3D modelling +
+path-tracing engine ported end to end into Blood — 20 modules, 30,693 lines of Blood, 1.72 MB
+binary; 32/32 benchmark parts identical to the original, STL/OBJ byte-identical, render diff
+0.008/255. Its renders are the picture of `out/bob.mp4`.
