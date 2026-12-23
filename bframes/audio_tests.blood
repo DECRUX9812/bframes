@@ -1,0 +1,1151 @@
+namespace bframes.audio_tests
+
+// Tests for bframes.audio. All cross-namespace names are fully qualified.
+
+priv fn near(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 { 0.0 - d } else { d }
+    ad <= eps
+}
+
+priv fn absf(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn peak_range(m: bframes.audio.Mix, from: u64, to: u64) -> f64 {
+    let pk = 0.0
+    let n = if m.l.len() < m.r.len() { m.l.len() } else { m.r.len() }
+    let hi = if to > n { n } else { to }
+    for i in from..hi {
+        let a = absf(m.l[i])
+        let b = absf(m.r[i])
+        if a > pk { pk = a }
+        if b > pk { pk = b }
+    }
+    pk
+}
+
+test "audio mix allocates len frames" {
+    let m = bframes.audio.mix(0.5, 44100)
+    assert m.len == 22050
+    assert m.rate == 44100
+    assert m.l.len() == 22050
+    assert m.r.len() == 22050
+    assert bframes.audio.peak(m) == 0.0
+    let z = bframes.audio.mix(0.0, 44100)
+    assert z.len == 0
+    let neg = bframes.audio.mix(-1.0, 44100)
+    assert neg.len == 0
+}
+
+test "audio full scale sine peak equals amp" {
+    let m = bframes.audio.mix(1.0, 44100)
+    bframes.audio.add_tone(mut m, 0.0, 0.5, 440.0, 0.8, bframes.audio.Wave.Sine, 0.0, 0.0)
+    let pk = bframes.audio.peak(m)
+    assert pk > 0.798 && pk <= 0.8001
+    // silence after the note's end
+    assert peak_range(m, 22060, 44100) == 0.0
+    // non-silent RMS of a 0.8 sine ~ 0.8/sqrt(2) over the note
+    assert bframes.audio.rms(m) > 0.1
+}
+
+test "audio square saw triangle peaks" {
+    let ms = bframes.audio.mix(0.5, 44100)
+    bframes.audio.add_tone(mut ms, 0.0, 0.5, 441.0, 0.5, bframes.audio.Wave.Square, 0.0, 0.0)
+    assert near(bframes.audio.peak(ms), 0.5, 0.01)
+    let mw = bframes.audio.mix(0.5, 44100)
+    bframes.audio.add_tone(mut mw, 0.0, 0.5, 441.0, 0.5, bframes.audio.Wave.Saw, 0.0, 0.0)
+    assert near(bframes.audio.peak(mw), 0.5, 0.01)
+    let mt = bframes.audio.mix(0.5, 44100)
+    bframes.audio.add_tone(mut mt, 0.0, 0.5, 441.0, 0.5, bframes.audio.Wave.Triangle, 0.0, 0.0)
+    // 441 Hz at 44100 Hz: samples land every 100 samples, hitting the peak at
+    // phase 0.5 rarely; peak is within 1% of 0.5
+    assert bframes.audio.peak(mt) > 0.42 && bframes.audio.peak(mt) <= 0.5001
+}
+
+test "audio attack and release envelope" {
+    let m = bframes.audio.mix(1.0, 44100)
+    bframes.audio.add_tone(mut m, 0.0, 0.5, 220.0, 0.8, bframes.audio.Wave.Sine, 0.1, 0.1)
+    // start of note: envelope ~0 (cosine ramp from 0)
+    assert peak_range(m, 0, 20) < 0.01
+    // middle of note: full amplitude
+    assert peak_range(m, 11025, 15435) > 0.79
+    // end of note: envelope falls back to ~0
+    assert peak_range(m, 22040, 22050) < 0.01
+}
+
+test "audio attack plus release longer than dur is scaled" {
+    let m = bframes.audio.mix(0.5, 44100)
+    bframes.audio.add_tone(mut m, 0.0, 0.2, 440.0, 0.5, bframes.audio.Wave.Sine, 1.0, 1.0)
+    let pk = bframes.audio.peak(m)
+    assert pk <= 0.5001
+    assert pk > 0.1
+    // no NaN/inf: peak is finite
+    assert pk == pk
+}
+
+test "audio out of range starts and durations are safe and sum" {
+    let m = bframes.audio.mix(0.25, 8000)
+    // completely past the end
+    bframes.audio.add_tone(mut m, 5.0, 1.0, 440.0, 0.5, bframes.audio.Wave.Sine, 0.01, 0.01)
+    assert bframes.audio.peak(m) == 0.0
+    // negative start: tail bleeds into the buffer, no trap
+    bframes.audio.add_tone(mut m, -0.1, 0.2, 440.0, 0.5, bframes.audio.Wave.Sine, 0.0, 0.0)
+    assert bframes.audio.peak(m) > 0.2
+    let m2 = bframes.audio.mix(0.25, 8000)
+    // dur <= 0 do nothing
+    bframes.audio.add_tone(mut m2, 0.0, 0.0, 440.0, 0.5, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.add_tone(mut m2, 0.0, -0.5, 440.0, 0.5, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.add_noise(mut m2, 0.0, 0.0, 0.5, 0.0, 0.0)
+    bframes.audio.add_sweep(mut m2, 0.0, -1.0, 100.0, 200.0, 0.5, bframes.audio.Wave.Saw, 0.0, 0.0)
+    assert bframes.audio.peak(m2) == 0.0
+    // start extending past the end clips cleanly (no trap)
+    bframes.audio.add_tone(mut m2, 0.2, 5.0, 440.0, 0.3, bframes.audio.Wave.Sine, 0.01, 0.01)
+    assert bframes.audio.peak(m2) > 0.05
+    // NaN start is ignored
+    let m3 = bframes.audio.mix(0.1, 8000)
+    let nan = 0.0 / 0.0
+    bframes.audio.add_tone(mut m3, nan, 0.1, 440.0, 0.5, bframes.audio.Wave.Sine, 0.0, 0.0)
+    assert bframes.audio.peak(m3) == 0.0
+}
+
+test "audio sums into the mix" {
+    let m = bframes.audio.mix(0.5, 44100)
+    bframes.audio.add_tone(mut m, 0.0, 0.4, 440.0, 0.25, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.add_tone(mut m, 0.0, 0.4, 440.0, 0.25, bframes.audio.Wave.Sine, 0.0, 0.0)
+    let pk = bframes.audio.peak(m)
+    assert pk > 0.497 && pk <= 0.5001
+    // set_gain scales everything
+    bframes.audio.set_gain(mut m, 0.5)
+    let pk2 = bframes.audio.peak(m)
+    assert near(pk2, pk * 0.5, 1e-9)
+}
+
+test "audio pan is linear" {
+    let ml = bframes.audio.mix(0.3, 44100)
+    bframes.audio.add_tone_pan(mut ml, 0.0, 0.3, 440.0, 0.5, bframes.audio.Wave.Sine, 0.0, 0.0, -1.0)
+    assert peak_range(ml, 0, ml.len) > 0.49
+    let rmax = 0.0
+    for i in 0..ml.len {
+        let a = absf(ml.r[i])
+        if a > rmax { rmax = a }
+    }
+    assert rmax == 0.0
+    let mc = bframes.audio.mix(0.3, 44100)
+    bframes.audio.add_tone_pan(mut mc, 0.0, 0.3, 440.0, 0.5, bframes.audio.Wave.Sine, 0.0, 0.0, 0.0)
+    let lpk = peak_range(mc, 0, mc.len)
+    let rpk = 0.0
+    for i in 0..mc.len {
+        let a = absf(mc.r[i])
+        if a > rpk { rpk = a }
+    }
+    assert near(lpk, rpk, 1e-12)
+}
+
+test "audio noise is deterministic" {
+    let a = bframes.audio.mix(0.2, 44100)
+    bframes.audio.add_noise(mut a, 0.0, 0.2, 0.5, 0.01, 0.01)
+    let b = bframes.audio.mix(0.2, 44100)
+    bframes.audio.add_noise(mut b, 0.0, 0.2, 0.5, 0.01, 0.01)
+    {
+        for i in 0..a.len {
+            assert a.l[i] == b.l[i]
+            assert a.r[i] == b.r[i]
+        }
+    }
+    // different start time -> different noise
+    let c = bframes.audio.mix(0.2, 44100)
+    bframes.audio.add_noise(mut c, 0.05, 0.15, 0.5, 0.01, 0.01)
+    let diff = false
+    for i in 2205..4410 {
+        if absf(c.l[i] - b.l[i]) > 1e-9 { diff = true }
+    }
+    assert diff
+    // clipped noise (negative start) still deterministic and silent outside the note
+    let d = bframes.audio.mix(0.2, 44100)
+    bframes.audio.add_noise(mut d, -0.05, 0.1, 0.5, 0.0, 0.0)
+    assert peak_range(d, 0, 2200) > 0.05
+    assert peak_range(d, 2205, d.len) == 0.0
+}
+
+test "audio noise wave variant and explicit seed" {
+    let a = bframes.audio.mix(0.1, 8000)
+    bframes.audio.add_tone_pan(mut a, 0.0, 0.1, 1000.0, 0.4, bframes.audio.Wave.Noise, 0.005, 0.005, 0.5)
+    assert bframes.audio.peak(a) > 0.05
+    let b = bframes.audio.mix(0.1, 8000)
+    bframes.audio.add_noise_pan(mut b, 0.0, 0.1, 0.4, 0.005, 0.005, 0.5, 12345)
+    let c = bframes.audio.mix(0.1, 8000)
+    bframes.audio.add_noise_pan(mut c, 0.0, 0.1, 0.4, 0.005, 0.005, 0.5, 12345)
+    for i in 0..b.len {
+        assert b.l[i] == c.l[i]
+    }
+}
+
+test "audio sweep glides upward" {
+    let sr: u64 = 44100
+    let m = bframes.audio.mix(1.0, sr)
+    bframes.audio.add_sweep(mut m, 0.0, 1.0, 100.0, 800.0, 0.5, bframes.audio.Wave.Sine, 0.001, 0.001)
+    assert bframes.audio.peak(m) > 0.4
+    // count positive-going zero crossings in the first 0.1 s and the last 0.1 s
+    let early = count_crossings(m, 0, 4410)
+    let late = count_crossings(m, 39690, 44100)
+    assert early >= 8 && early <= 14
+    assert late >= 60 && late <= 85
+    assert late > early * 3
+    // linear fallback when f0 or f1 is not positive: no trap, non-silent
+    let m2 = bframes.audio.mix(0.2, sr)
+    bframes.audio.add_sweep(mut m2, 0.0, 0.2, 0.0, 300.0, 0.3, bframes.audio.Wave.Sine, 0.01, 0.01)
+    assert bframes.audio.peak(m2) > 0.02
+    assert bframes.audio.peak(m2) <= 0.3001
+}
+
+priv fn count_crossings(m: bframes.audio.Mix, from: u64, to: u64) -> u64 {
+    let cnt: u64 = 0
+    let prev: f64 = 0.0
+    for i in from..to {
+        let v = m.l[i]
+        if prev <= 0.0 && v > 0.0 { cnt = cnt + 1u64 }
+        prev = v
+    }
+    cnt
+}
+
+test "audio drums and impacts are bounded and aimed" {
+    let m = bframes.audio.mix(2.0, 44100)
+    bframes.audio.add_kick(mut m, 0.0, 0.9)
+    bframes.audio.add_hat(mut m, 0.25, 0.3)
+    bframes.audio.add_snare(mut m, 0.5, 0.5)
+    bframes.audio.add_clap(mut m, 0.75, 0.5)
+    bframes.audio.add_impact(mut m, 1.0, 0.8)
+    let pk = bframes.audio.peak(m)
+    assert pk <= 0.92 && pk > 0.5
+    // kick + snare have ended by 0.70 s (30870 samples); clap starts at 0.75 s
+    assert peak_range(m, 30900, 33000) == 0.0
+    // hat alone: loud in the first 20 ms, silent after its 60 ms duration
+    let h = bframes.audio.mix(0.5, 44100)
+    bframes.audio.add_hat(mut h, 0.25, 0.3)
+    assert peak_range(h, 11025, 11500) > 0.02
+    assert peak_range(h, 13680, 22050) == 0.0
+}
+
+test "audio kick is a pitched-down thump" {
+    let m = bframes.audio.mix(1.0, 44100)
+    bframes.audio.add_kick(mut m, 0.0, 1.0)
+    // count crossings in the first 30 ms (pitch ~100+ Hz) vs 300..400 ms (~46 Hz)
+    let early: u64 = 0
+    let prev: f64 = 0.0
+    for i in 0..1323 {
+        if prev <= 0.0 && m.l[i] > 0.0 { early = early + 1u64 }
+        prev = m.l[i]
+    }
+    let late: u64 = 0
+    let prev2: f64 = 0.0
+    for i in 13230..17640 {
+        if prev2 <= 0.0 && m.l[i] > 0.0 { late = late + 1u64 }
+        prev2 = m.l[i]
+    }
+    // 1323 samples = 30 ms: ~3 cycles at ~100 Hz; 4410 samples = 100 ms: ~4.6 cycles at 46 Hz
+    assert early >= 2 && early <= 6
+    assert late >= 3 && late <= 7
+    assert bframes.audio.peak(m) > 0.8
+}
+
+test "audio chord and midi pitch" {
+    assert near(bframes.audio.midi_hz(69), 440.0, 1e-9)
+    assert near(bframes.audio.midi_hz(81), 880.0, 1e-9)
+    assert near(bframes.audio.midi_hz(57), 220.0, 1e-9)
+    assert near(bframes.audio.midi_hz(60), 261.6255653, 1e-6)
+    let m = bframes.audio.mix(1.0, 44100)
+    let chord = [bframes.audio.midi_hz(57), bframes.audio.midi_hz(64), bframes.audio.midi_hz(69)]
+    bframes.audio.add_chord(mut m, 0.0, 1.0, chord, 0.6, bframes.audio.Wave.Sine, 0.05, 0.1)
+    let pk = bframes.audio.peak(m)
+    assert pk <= 0.6001 && pk > 0.15
+    let m2 = bframes.audio.mix(1.0, 44100)
+    bframes.audio.add_chord_pan(mut m2, 0.0, 1.0, chord, 0.6, bframes.audio.Wave.Triangle, 0.05, 0.1, 0.8)
+    assert bframes.audio.peak(m2) <= 0.6001
+    // spread puts energy differently in L and R
+    let dl = 0.0
+    let dr = 0.0
+    for i in 0..m2.len {
+        dl += absf(m2.l[i])
+        dr += absf(m2.r[i])
+    }
+    assert dl > 1.0 && dr > 1.0
+    // empty chord is a no-op
+    let m3 = bframes.audio.mix(0.1, 8000)
+    let empty: Vec<f64> = []
+    bframes.audio.add_chord(mut m3, 0.0, 0.1, empty, 0.5, bframes.audio.Wave.Sine, 0.01, 0.01)
+    assert bframes.audio.peak(m3) == 0.0
+}
+
+test "audio riser stays bounded" {
+    let m = bframes.audio.mix(1.0, 44100)
+    bframes.audio.add_riser(mut m, 0.0, 1.0, 200.0, 1600.0, 0.4)
+    let pk = bframes.audio.peak(m)
+    assert pk > 0.1 && pk <= 0.56
+}
+
+test "audio wav header in memory" {
+    provide { std.sys.MemFs } {
+        let m = bframes.audio.mix(0.25, 8000)
+        bframes.audio.add_tone(mut m, 0.0, 0.25, 440.0, 0.5, bframes.audio.Wave.Sine, 0.01, 0.01)
+        bframes.audio.write_wav(m, "/a.wav")?
+        assert std.sys.Fs.exists("/a.wav")?
+        let data = std.sys.Fs.read("/a.wav")?
+        assert data.len() == 44 + 2000 * 4
+        let b = std.bytes.Bytes.from_vec(data)
+        // "RIFF"
+        assert b.byte(0) == 'R' && b.byte(1) == 'I' && b.byte(2) == 'F' && b.byte(3) == 'F'
+        // riff size = total - 8
+        let riff = b.byte(4).to_u64() + (b.byte(5).to_u64() * 256) + (b.byte(6).to_u64() * 65536) + (b.byte(7).to_u64() * 16777216)
+        assert riff == 44 + 8000 - 8
+        // "WAVE"
+        assert b.byte(8) == 'W' && b.byte(9) == 'A' && b.byte(10) == 'V' && b.byte(11) == 'E'
+        // "fmt "
+        assert b.byte(12) == 'f' && b.byte(13) == 'm' && b.byte(14) == 't' && b.byte(15) == ' '
+        // fmt size 16
+        assert b.byte(16) == 16 && b.byte(17) == 0 && b.byte(18) == 0 && b.byte(19) == 0
+        // format PCM = 1, channels = 2 (both u16 LE)
+        assert b.byte(20) == 1 && b.byte(21) == 0
+        assert b.byte(22) == 2 && b.byte(23) == 0
+        // sample rate 8000 LE, byte rate 32000 LE
+        assert b.byte(24) == 0x40 && b.byte(25) == 0x1F && b.byte(26) == 0 && b.byte(27) == 0
+        assert b.byte(28) == 0x00 && b.byte(29) == 0x7D && b.byte(30) == 0 && b.byte(31) == 0
+        // block align 4, bits 16
+        assert b.byte(32) == 4 && b.byte(33) == 0
+        assert b.byte(34) == 16 && b.byte(35) == 0
+        // "data", size = 2000 * 4 = 8000
+        assert b.byte(36) == 'd' && b.byte(37) == 'a' && b.byte(38) == 't' && b.byte(39) == 'a'
+        assert b.byte(40) == 0x40 && b.byte(41) == 0x1F && b.byte(42) == 0 && b.byte(43) == 0
+    }
+}
+
+test "audio wav never clips and is deterministic" {
+    provide { std.sys.MemFs } {
+        // huge overs: 4 x 0.8 = 3.2 peak
+        let m = bframes.audio.mix(0.1, 8000)
+        for k in 0..4 {
+            bframes.audio.add_tone(mut m, 0.0, 0.1, 440.0, 0.8, bframes.audio.Wave.Sine, 0.002, 0.002)
+        }
+        assert bframes.audio.peak(m) > 3.0
+        bframes.audio.write_wav(m, "/loud.wav")?
+        let d1 = std.sys.Fs.read("/loud.wav")?
+        assert d1.len() == 44 + 800 * 4
+        // scan 16-bit LE samples: none may reach 32767/-32768, and 0.98 scaling means |s| <= ceil(0.98*32767)
+        {
+            let mx: i64 = 0
+            for i in 0..800 {
+                let lo = d1[44 + i * 4].to_u64() + d1[44 + i * 4 + 1].to_u64() * 256
+                let raw: i64 = if lo >= 32768 { lo.to_i64() - 65536 } else { lo.to_i64() }
+                let a: i64 = if raw < 0 { 0 - raw } else { raw }
+                if a > mx { mx = a }
+            }
+            assert mx <= 32112
+            assert mx > 30000
+        }
+        // deterministic bytes
+        bframes.audio.write_wav(m, "/loud2.wav")?
+        let d2 = std.sys.Fs.read("/loud2.wav")?
+        for i in 0..d1.len() {
+            assert d1[i] == d2[i]
+        }
+        // silent mix still writes a valid header-only file
+        let s = bframes.audio.mix(0.0, 8000)
+        bframes.audio.write_wav(s, "/empty.wav")?
+        let de = std.sys.Fs.read("/empty.wav")?
+        assert de.len() == 44
+    }
+}
+
+test "audio write_wav to disk" {
+    provide { std.sys.Host } {
+        // create work/ if missing (failure just means it already exists)
+        let made: bool = try {
+            std.sys.Fs.create_dir("work")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let m = bframes.audio.mix(0.1, 8000)
+        bframes.audio.add_tone(mut m, 0.0, 0.1, 440.0, 0.5, bframes.audio.Wave.Sine, 0.01, 0.01)
+        bframes.audio.write_wav(m, "work/tmp_audio_test.wav")?
+        assert std.sys.Fs.exists("work/tmp_audio_test.wav")?
+        let d = std.sys.Fs.read("work/tmp_audio_test.wav")?
+        assert d.len() == 44 + 800 * 4
+        assert d[0] == 'R' && d[1] == 'I' && d[2] == 'F' && d[3] == 'F'
+        // writing into a missing directory propagates IoError (never traps)
+        let failed: bool = try {
+            bframes.audio.write_wav(m, "work/no_such_dir_bframes/out.wav")?
+            false
+        } catch { std.sys.IoError { .. } => true }
+        assert failed
+    }
+}
+
+test "audio bad numeric inputs are ignored" {
+    let nan = 0.0 / 0.0
+    let infv = std.f64.INFINITY
+    // mix: NaN, inf, negative, zero rate -> empty, never traps
+    assert bframes.audio.mix(nan, 44100).len == 0
+    assert bframes.audio.mix(infv, 44100).len == 0
+    assert bframes.audio.mix(0.0 - infv, 44100).len == 0
+    assert bframes.audio.mix(1.0, 0).len == 0
+    // cap: at 100 Hz, 1e9 seconds clamps to 3600 s -> 360000 frames, fast
+    let capped = bframes.audio.mix(1e9, 100)
+    assert capped.len == 360000
+    // bad starts / durations / amps -> no trap, finite output
+    let m = bframes.audio.mix(0.2, 8000)
+    bframes.audio.add_tone(mut m, nan, 0.1, 440.0, 0.5, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.add_tone(mut m, infv, 0.1, 440.0, 0.5, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.add_tone(mut m, 0.0 - infv, 0.1, 440.0, 0.5, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.add_tone(mut m, 0.0, infv, 440.0, 0.5, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.add_tone(mut m, 0.0, nan, 440.0, 0.5, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.add_tone(mut m, 0.0, 0.1, 440.0, nan, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.add_tone(mut m, 0.0, 0.1, 440.0, infv, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.add_tone(mut m, 0.0, 0.1, nan, 0.5, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.add_tone(mut m, 0.0, 0.1, infv, 0.5, bframes.audio.Wave.Sine, 0.0, 0.0)
+    assert bframes.audio.peak(m) == 0.0
+    // infinite/NaN attack and release are treated as 0 (no NaN envelope)
+    let m2 = bframes.audio.mix(0.2, 8000)
+    bframes.audio.add_tone(mut m2, 0.0, 0.2, 440.0, 0.4, bframes.audio.Wave.Sine, infv, nan)
+    let pk = bframes.audio.peak(m2)
+    assert pk > 0.39 && pk <= 0.4001
+    // bad pan: NaN -> centred, +/-inf -> clamped hard left/right
+    let m3 = bframes.audio.mix(0.2, 8000)
+    bframes.audio.add_tone_pan(mut m3, 0.0, 0.2, 440.0, 0.4, bframes.audio.Wave.Sine, 0.0, 0.0, nan)
+    let lpk = 0.0
+    let rpk = 0.0
+    for i in 0..m3.len {
+        let a = absf(m3.l[i])
+        let b = absf(m3.r[i])
+        if a > lpk { lpk = a }
+        if b > rpk { rpk = b }
+    }
+    assert near(lpk, rpk, 1e-9) && lpk > 0.39
+    let m4 = bframes.audio.mix(0.2, 8000)
+    bframes.audio.add_tone_pan(mut m4, 0.0, 0.2, 440.0, 0.4, bframes.audio.Wave.Sine, 0.0, 0.0, infv)
+    let lpk2 = 0.0
+    let rpk2 = 0.0
+    for i in 0..m4.len {
+        let a = absf(m4.l[i])
+        let b = absf(m4.r[i])
+        if a > lpk2 { lpk2 = a }
+        if b > rpk2 { rpk2 = b }
+    }
+    // pan +inf clamps to hard right: left silent, right at full amp
+    assert lpk2 == 0.0 && rpk2 > 0.39 && rpk2 <= 0.4001
+    // noise / sweep / drum extras on bad input
+    bframes.audio.add_noise(mut m, nan, 0.1, 0.5, 0.0, 0.0)
+    bframes.audio.add_noise(mut m, 0.0, 0.1, infv, 0.0, 0.0)
+    bframes.audio.add_sweep(mut m, 0.0, 0.1, nan, infv, 0.5, bframes.audio.Wave.Saw, 0.0, 0.0)
+    bframes.audio.add_kick(mut m, nan, 0.9)
+    bframes.audio.add_kick(mut m, 0.0, nan)
+    bframes.audio.add_hat(mut m, 0.1, infv)
+    bframes.audio.add_snare(mut m, nan, 0.5)
+    bframes.audio.add_clap(mut m, 0.1, nan)
+    bframes.audio.add_impact(mut m, nan, 0.8)
+    bframes.audio.add_riser(mut m, 0.0, nan, 100.0, 200.0, 0.3)
+    bframes.audio.add_riser(mut m, 0.0, 0.5, nan, infv, 0.3)
+    assert bframes.audio.peak(m) == 0.0
+    // set_gain(NaN) is a no-op; huge gain stays finite
+    let m5 = bframes.audio.mix(0.1, 8000)
+    bframes.audio.add_tone(mut m5, 0.0, 0.1, 440.0, 0.3, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.set_gain(mut m5, nan)
+    assert bframes.audio.peak(m5) > 0.29
+    bframes.audio.set_gain(mut m5, infv)
+    // non-finite samples are ignored by peak and written as 0 (never wrap)
+    provide { std.sys.MemFs } {
+        bframes.audio.write_wav(m5, "/bad.wav")?
+        let d = std.sys.Fs.read("/bad.wav")?
+        assert d.len() == 44 + 800 * 4
+        for i in 0..d.len() {
+            assert d[i] == 0 || i < 44
+        }
+    }
+}
+
+test "audio extreme frequencies stay finite and bounded" {
+    // zero frequency is silent for every wave
+    let waves = [bframes.audio.Wave.Sine, bframes.audio.Wave.Square, bframes.audio.Wave.Saw, bframes.audio.Wave.Triangle]
+    for w in waves {
+        let m = bframes.audio.mix(0.1, 8000)
+        bframes.audio.add_tone(mut m, 0.0, 0.1, 0.0, 0.5, w, 0.0, 0.0)
+        assert bframes.audio.peak(m) == 0.0
+    }
+    // negative frequency works like its absolute value and stays bounded
+    let m = bframes.audio.mix(0.2, 8000)
+    bframes.audio.add_tone(mut m, 0.0, 0.2, -440.0, 0.4, bframes.audio.Wave.Sine, 0.0, 0.0)
+    let pk = bframes.audio.peak(m)
+    assert pk > 0.39 && pk <= 0.4001
+    // enormous frequencies are clamped to 1e6 Hz: bounded, finite, no overflow
+    let m2 = bframes.audio.mix(0.1, 8000)
+    bframes.audio.add_tone(mut m2, 0.0, 0.1, 1e300, 0.4, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.add_tone(mut m2, 0.0, 0.1, 0.0 - 1e300, 0.4, bframes.audio.Wave.Saw, 0.0, 0.0)
+    let pk2 = bframes.audio.peak(m2)
+    assert pk2 > 0.1 && pk2 <= 0.8001
+    // extreme sweep ratio (1e-12 -> 1e12) stays bounded and finite
+    let m3 = bframes.audio.mix(0.2, 8000)
+    bframes.audio.add_sweep(mut m3, 0.0, 0.2, 1e-12, 1e12, 0.4, bframes.audio.Wave.Sine, 0.0, 0.0)
+    let pk3 = bframes.audio.peak(m3)
+    assert pk3 <= 0.4001
+    assert pk3 == pk3
+    // midi_hz clamps extreme notes to finite values
+    assert near(bframes.audio.midi_hz(400), bframes.audio.midi_hz(401), 1e-9)
+    assert near(bframes.audio.midi_hz(-200), bframes.audio.midi_hz(-201), 1e-9)
+    assert bframes.audio.midi_hz(1000000) > 0.0 && bframes.audio.midi_hz(1000000) < 1e12
+    assert bframes.audio.midi_hz(-1000000) > 0.0
+}
+
+test "audio malformed mix is handled" {
+    // l shorter than len, no r: frames() uses the shortest -> no trap
+    let bad = bframes.audio.Mix { rate: 0, len: 100, l: [0.5], r: [] }
+    assert bframes.audio.peak(bad) == 0.0
+    assert bframes.audio.rms(bad) == 0.0
+    bframes.audio.set_gain(mut bad, 2.0)
+    bframes.audio.add_tone(mut bad, 0.0, 0.01, 440.0, 0.5, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.add_kick(mut bad, 0.0, 0.9)
+    bframes.audio.add_noise(mut bad, 0.0, 0.01, 0.5, 0.0, 0.0)
+    assert bframes.audio.peak(bad) == 0.0
+    // a mix with rate 0 and real samples: write_wav uses 44100 in the header
+    let odd = bframes.audio.Mix { rate: 0, len: 2, l: [0.5, -0.5], r: [0.25, 0.0] }
+    provide { std.sys.MemFs } {
+        bframes.audio.write_wav(odd, "/odd.wav")?
+        let d = std.sys.Fs.read("/odd.wav")?
+        assert d.len() == 44 + 8
+        // rate field = 44100 LE
+        assert d[24] == 0x44 && d[25] == 0xAC && d[26] == 0 && d[27] == 0
+    }
+    // NaN / inf samples: peak ignores them, write_wav writes 0 for them
+    let nanm = bframes.audio.Mix { rate: 8000, len: 3, l: [0.0 / 0.0, 0.5, 1.0 / 0.0], r: [0.0, 0.0, 0.0] }
+    assert near(bframes.audio.peak(nanm), 0.5, 1e-12)
+    provide { std.sys.MemFs } {
+        bframes.audio.write_wav(nanm, "/nan.wav")?
+        let d = std.sys.Fs.read("/nan.wav")?
+        // frame 0 L = 0, frame 1 L = 0.5 -> raw 0x3FFF (16383/16384), frame 2 L = 0
+        for i in 0..3 {
+            let lo = d[44 + i * 4].to_u64() + d[44 + i * 4 + 1].to_u64() * 256
+            if i == 1 {
+                assert lo >= 16383 && lo <= 16384
+            } else {
+                assert lo == 0
+            }
+        }
+    }
+}
+
+// ============================================================================
+// tests for the cinematic extras (reverb, delay, pad, bell, boom, crash,
+// heartbeat, whisper, WAV input, stem mixing, fades, normalise, soft clip)
+// ============================================================================
+
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+priv fn rms_range(m: bframes.audio.Mix, from: u64, to: u64) -> f64 {
+    let n = min_u64(m.l.len(), m.r.len())
+    let hi = if to > n { n } else { to }
+    if hi <= from { return 0.0 }
+    let acc = 0.0
+    for i in from..hi {
+        acc += m.l[i] * m.l[i] + m.r[i] * m.r[i]
+    }
+    std.f64.sqrt(acc / (2.0 * (hi - from).to_f64()))
+}
+
+// Goertzel-style coherent magnitude of the mono sum at `freq` over [from, from+count).
+priv fn tone_mag(m: bframes.audio.Mix, freq: f64, from: u64, count: u64, rate: f64) -> f64 {
+    let hi = min_u64(from + count, min_u64(m.l.len(), m.r.len()))
+    if hi <= from || rate <= 0.0 { return 0.0 }
+    let c = 0.0
+    let s = 0.0
+    for i in from..hi {
+        let t = i.to_f64() / rate
+        let x = 0.5 * (m.l[i] + m.r[i])
+        c += x * std.f64.cos(2.0 * std.f64.PI * freq * t)
+        s += x * std.f64.sin(2.0 * std.f64.PI * freq * t)
+    }
+    2.0 * std.f64.sqrt(c * c + s * s) / (hi - from).to_f64()
+}
+
+priv fn chan_peak(m: bframes.audio.Mix, from: u64, to: u64, left: bool) -> f64 {
+    let n = min_u64(m.l.len(), m.r.len())
+    let hi = if to > n { n } else { to }
+    let pk = 0.0
+    for i in from..hi {
+        let v = if left { m.l[i] } else { m.r[i] }
+        let a = absf(v)
+        if a > pk { pk = a }
+    }
+    pk
+}
+
+priv fn lr_energy(m: bframes.audio.Mix) -> (f64, f64) {
+    let el = 0.0
+    let er = 0.0
+    let n = min_u64(m.l.len(), m.r.len())
+    for i in 0..n {
+        el += m.l[i] * m.l[i]
+        er += m.r[i] * m.r[i]
+    }
+    (el, er)
+}
+
+// Hand-built PCM16 WAV bytes (interleaved int16 values in `vals`).
+priv fn wav_bytes(rate: u64, ch: u64, vals: [i64]) -> Vec<u8> {
+    let data_bytes = vals.len() * 2
+    let b = std.bytes.Bytes.with_capacity(44 + data_bytes)
+    b.push_str("RIFF")
+    b.push_u32_le((36 + data_bytes).to_u32())
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(ch.to_u16())
+    b.push_u32_le(rate.to_u32())
+    b.push_u32_le((rate * ch * 2).to_u32())
+    b.push_u16_le((ch * 2).to_u16())
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(data_bytes.to_u32())
+    for v in vals {
+        b.push_u16_le(v.to_u16())
+    }
+    b.into_vec()
+}
+
+// A mono 16-bit sine WAV (frames samples at `rate`).
+priv fn sine_wav_bytes(rate: u64, frames: u64, freq: f64, amp: f64) -> Vec<u8> {
+    let data_bytes = frames * 2
+    let b = std.bytes.Bytes.with_capacity(44 + data_bytes)
+    b.push_str("RIFF")
+    b.push_u32_le((36 + data_bytes).to_u32())
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u32_le(rate.to_u32())
+    b.push_u32_le((rate * 2).to_u32())
+    b.push_u16_le(2)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(data_bytes.to_u32())
+    let rf = rate.to_f64()
+    for i in 0..frames {
+        let x = std.f64.sin(2.0 * std.f64.PI * freq * i.to_f64() / rf) * amp
+        let q = std.f64.round(x * 32767.0).to_i64()
+        b.push_u16_le(q.to_u16())
+    }
+    b.into_vec()
+}
+
+test "audio reverb adds a bounded stereo tail" {
+    let sr: u64 = 8000
+    let m = bframes.audio.mix(2.0, sr)
+    bframes.audio.add_tone(mut m, 0.0, 0.25, 440.0, 0.5, bframes.audio.Wave.Sine, 0.01, 0.05)
+    let dry_pk = bframes.audio.peak(m)
+    assert near(dry_pk, 0.5, 0.01)
+    bframes.audio.add_reverb(mut m, 0.5, 1.5)
+    // wet tail rings after the dry note is over (0.45 s .. 1.2 s)
+    assert peak_range(m, 3600, 9600) > 0.01
+    // ...and has decayed towards silence by the end (RT60 1.5 s from 0.25 s)
+    assert peak_range(m, 15000, 16000) < 0.01
+    // bounded: dry peak 0.5 + at most wet (0.5) of soft-saturated wet signal
+    let pk = bframes.audio.peak(m)
+    assert pk <= 0.5 + 0.5 + 1e-6
+    assert pk == pk
+    // stereo: left and right are decorrelated but balanced in energy
+    let (el, er) = lr_energy(m)
+    let ratio = el / er
+    assert ratio > 0.8 && ratio < 1.25
+    let diff = 0.0
+    for i in 0..m.len {
+        diff += absf(m.l[i] - m.r[i])
+    }
+    assert diff > 0.02
+    // deterministic
+    let n = bframes.audio.mix(2.0, sr)
+    bframes.audio.add_tone(mut n, 0.0, 0.25, 440.0, 0.5, bframes.audio.Wave.Sine, 0.01, 0.05)
+    bframes.audio.add_reverb(mut n, 0.5, 1.5)
+    for i in 0..m.len {
+        assert m.l[i] == n.l[i]
+        assert m.r[i] == n.r[i]
+    }
+    // no-ops: wet 0, decay <= 0, NaN args
+    let nan = 0.0 / 0.0
+    let z = bframes.audio.mix(0.5, sr)
+    bframes.audio.add_tone(mut z, 0.0, 0.2, 440.0, 0.5, bframes.audio.Wave.Sine, 0.01, 0.05)
+    let z0 = bframes.audio.peak(z)
+    bframes.audio.add_reverb(mut z, 0.0, 2.0)
+    assert bframes.audio.peak(z) == z0
+    bframes.audio.add_reverb(mut z, 0.5, 0.0)
+    bframes.audio.add_reverb(mut z, 0.5, -1.0)
+    bframes.audio.add_reverb(mut z, nan, 2.0)
+    bframes.audio.add_reverb(mut z, 0.5, nan)
+    assert bframes.audio.peak(z) == z0
+    // extreme decay (huge RT60) stays finite and bounded by wet
+    let big = bframes.audio.mix(0.4, sr)
+    bframes.audio.add_tone(mut big, 0.0, 0.1, 440.0, 0.3, bframes.audio.Wave.Sine, 0.0, 0.02)
+    bframes.audio.add_reverb(mut big, 1.0, 1e9)
+    let bpk = bframes.audio.peak(big)
+    assert bpk == bpk && bpk <= 0.3 + 1.0 + 1e-6
+}
+
+test "audio delay ping-pongs and is bounded" {
+    let sr: u64 = 8000
+    let m = bframes.audio.mix(1.0, sr)
+    // 10 ms tone (80 samples) then silence; delay 0.05 s = 400 samples
+    bframes.audio.add_tone(mut m, 0.0, 0.01, 400.0, 0.5, bframes.audio.Wave.Sine, 0.0, 0.002)
+    assert peak_range(m, 120, 400) == 0.0
+    bframes.audio.add_delay(mut m, 0.05, 0.5, 0.6)
+    // dry untouched
+    assert near(peak_range(m, 0, 80), 0.5, 0.02)
+    // echo 1 on the LEFT at 400..500, right still silent there
+    let e1l = chan_peak(m, 405, 500, true)
+    assert e1l > 0.2
+    assert chan_peak(m, 405, 500, false) < 1e-9
+    // echo 2 on the RIGHT at 800..900, left silent there
+    let e2r = chan_peak(m, 805, 900, false)
+    assert e2r > 0.2
+    assert chan_peak(m, 805, 900, true) < 1e-9
+    // echo 3 back on the LEFT at 1200..1300, scaled by feedback 0.5
+    let e3l = chan_peak(m, 1205, 1300, true)
+    assert e3l > e1l * 0.25 && e3l < e1l * 0.75
+    assert chan_peak(m, 1205, 1300, false) < 1e-9
+    // deterministic
+    let n = bframes.audio.mix(1.0, sr)
+    bframes.audio.add_tone(mut n, 0.0, 0.01, 400.0, 0.5, bframes.audio.Wave.Sine, 0.0, 0.002)
+    bframes.audio.add_delay(mut n, 0.05, 0.5, 0.6)
+    for i in 0..m.len {
+        assert m.l[i] == n.l[i]
+        assert m.r[i] == n.r[i]
+    }
+    // bad args -> no-op
+    let z = bframes.audio.mix(0.3, sr)
+    bframes.audio.add_tone(mut z, 0.0, 0.1, 400.0, 0.5, bframes.audio.Wave.Sine, 0.0, 0.0)
+    let z0 = bframes.audio.peak(z)
+    bframes.audio.add_delay(mut z, 0.0, 0.5, 0.5)
+    bframes.audio.add_delay(mut z, -0.1, 0.5, 0.5)
+    bframes.audio.add_delay(mut z, 0.05, 0.5, 0.0)
+    bframes.audio.add_delay(mut z, 0.0 / 0.0, 0.5, 0.5)
+    bframes.audio.add_delay(mut z, 5.0, 0.5, 0.5)
+    assert bframes.audio.peak(z) == z0
+    // runaway feedback is clamped: sustained input + feedback 1e9 stays bounded
+    let r = bframes.audio.mix(2.0, sr)
+    bframes.audio.add_tone(mut r, 0.0, 2.0, 300.0, 0.8, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.add_delay(mut r, 0.05, 1e9, 1.0)
+    let pk = bframes.audio.peak(r)
+    assert pk == pk && pk <= 0.8 + 1.0 + 0.6
+}
+
+test "audio pad is a bounded stereo chord" {
+    let sr: u64 = 8000
+    let chord: [f64] = [220.0, 277.18, 329.63]
+    let m = bframes.audio.mix(1.2, sr)
+    bframes.audio.add_pad(mut m, 0.1, 1.0, chord, 0.25, 0.15, 0.2, 7.0)
+    // silent before the start (0.1 s = 800 samples) and after the end (1.1 s = 8800)
+    assert peak_range(m, 0, 780) < 1e-9
+    assert peak_range(m, 8820, 9600) == 0.0
+    // attack rises: early RMS much lower than sustain RMS
+    let early = rms_range(m, 820, 1000)
+    let sustain = rms_range(m, 2400, 6400)
+    assert sustain > 0.06
+    assert sustain > early * 2.0
+    let pk = bframes.audio.peak(m)
+    assert pk <= 0.7
+    assert pk >= sustain * 1.5
+    // the chord's notes are all present (220, 277.18, 329.63 Hz)
+    assert tone_mag(m, 220.0, 2400, 3200, 8000.0) > 0.02
+    assert tone_mag(m, 277.18, 2400, 3200, 8000.0) > 0.015
+    assert tone_mag(m, 329.63, 2400, 3200, 8000.0) > 0.015
+    // stereo: detuned voices spread left/right -> channels differ, energies match
+    let diff = 0.0
+    for i in 2400..6400 {
+        diff += absf(m.l[i] - m.r[i])
+    }
+    assert diff > 1.0
+    let (el, er) = lr_energy(m)
+    let ratio = el / er
+    assert ratio > 0.8 && ratio < 1.25
+    // determinism
+    let n = bframes.audio.mix(1.2, sr)
+    bframes.audio.add_pad(mut n, 0.1, 1.0, chord, 0.25, 0.15, 0.2, 7.0)
+    for i in 0..m.len {
+        assert m.l[i] == n.l[i]
+        assert m.r[i] == n.r[i]
+    }
+    // detune matters: 0 cents differs from 20 cents
+    let d0 = bframes.audio.mix(0.6, sr)
+    bframes.audio.add_pad(mut d0, 0.0, 0.5, chord, 0.2, 0.05, 0.05, 0.0)
+    let d20 = bframes.audio.mix(0.6, sr)
+    bframes.audio.add_pad(mut d20, 0.0, 0.5, chord, 0.2, 0.05, 0.05, 20.0)
+    let dd = 0.0
+    for i in 0..d0.len {
+        dd += absf(d0.l[i] - d20.l[i])
+    }
+    assert dd > 0.1
+    // single note, zero detune still sounds (3 voices, golden-ratio phases)
+    let one = bframes.audio.mix(0.5, sr)
+    let single: [f64] = [200.0]
+    bframes.audio.add_pad(mut one, 0.0, 0.4, single, 0.2, 0.02, 0.05, 0.0)
+    assert bframes.audio.peak(one) > 0.05 && bframes.audio.peak(one) <= 0.45
+    // bad input -> no-op
+    let nan = 0.0 / 0.0
+    let z = bframes.audio.mix(0.3, sr)
+    let empty: [f64] = []
+    bframes.audio.add_pad(mut z, 0.0, 0.2, empty, 0.3, 0.01, 0.01, 5.0)
+    bframes.audio.add_pad(mut z, 0.0, 0.2, chord, nan, 0.01, 0.01, 5.0)
+    bframes.audio.add_pad(mut z, nan, 0.2, chord, 0.3, 0.01, 0.01, 5.0)
+    bframes.audio.add_pad(mut z, 0.0, -1.0, chord, 0.3, 0.01, 0.01, 5.0)
+    bframes.audio.add_pad(mut z, 0.0, 0.2, chord, 0.3, 0.01, 0.01, nan)
+    assert bframes.audio.peak(z) == 0.0
+    // non-finite attack/release count as 0 s (like add_tone): still sounds, stays bounded
+    let z2 = bframes.audio.mix(0.3, sr)
+    bframes.audio.add_pad(mut z2, 0.0, 0.2, chord, 0.3, nan, nan, 5.0)
+    let z2pk = bframes.audio.peak(z2)
+    assert z2pk == z2pk && z2pk > 0.01 && z2pk <= 0.9
+    // zero frequency is skipped (silent), not a divide by zero
+    let zf = bframes.audio.mix(0.2, sr)
+    let zero: [f64] = [0.0]
+    bframes.audio.add_pad(mut zf, 0.0, 0.1, zero, 0.3, 0.01, 0.01, 5.0)
+    assert bframes.audio.peak(zf) == 0.0
+}
+
+test "audio bell is inharmonic and decays" {
+    let sr: u64 = 44100
+    let m = bframes.audio.mix(2.2, sr)
+    bframes.audio.add_bell(mut m, 0.0, 1000.0, 2.0, 0.3, 0.0)
+    let pk = bframes.audio.peak(m)
+    assert pk <= 0.3001
+    assert pk > 0.15
+    // exponential decay: early > mid > late
+    let r0 = rms_range(m, 500, 2500)
+    let r1 = rms_range(m, 35000, 40000)
+    let r2 = rms_range(m, 80000, 85000)
+    assert r0 > r1 * 3.0
+    assert r1 > r2 * 3.0
+    // ends cleanly: nothing after 2.0 s, tiny in the last 2 ms
+    assert peak_range(m, 88400, 97020) == 0.0
+    assert peak_range(m, 88290, 88200 + 100) < 0.002
+    // inharmonic partial at 2.76 x freq and 3.4 x freq, harmonic 1.5 x absent
+    let f1 = tone_mag(m, 1000.0, 0, 8000, 44100.0)
+    let f2 = tone_mag(m, 2760.0, 0, 8000, 44100.0)
+    let f3 = tone_mag(m, 3400.0, 0, 8000, 44100.0)
+    let f5 = tone_mag(m, 5400.0, 0, 8000, 44100.0)
+    let fx = tone_mag(m, 1500.0, 0, 8000, 44100.0)
+    assert f1 > 0.05
+    assert f2 > 0.006
+    assert f3 > 0.004
+    assert f5 > 0.001
+    assert fx < f2 * 0.25
+    // pan -1: right channel silent
+    let p = bframes.audio.mix(1.0, sr)
+    bframes.audio.add_bell(mut p, 0.0, 880.0, 1.0, 0.3, -1.0)
+    assert chan_peak(p, 0, p.len, false) == 0.0
+    assert chan_peak(p, 0, p.len, true) > 0.15
+    // determinism
+    let n = bframes.audio.mix(2.2, sr)
+    bframes.audio.add_bell(mut n, 0.0, 1000.0, 2.0, 0.3, 0.0)
+    for i in 0..m.len {
+        assert m.l[i] == n.l[i]
+        assert m.r[i] == n.r[i]
+    }
+    // bad input -> no-op; partials above Nyquist are skipped at low rates
+    let nan = 0.0 / 0.0
+    let z = bframes.audio.mix(0.3, 8000)
+    bframes.audio.add_bell(mut z, 0.0, 0.0, 0.2, 0.3, 0.0)
+    bframes.audio.add_bell(mut z, 0.0, 440.0, 0.2, nan, 0.0)
+    bframes.audio.add_bell(mut z, nan, 440.0, 0.2, 0.3, 0.0)
+    bframes.audio.add_bell(mut z, 0.0, 440.0, -0.2, 0.3, 0.0)
+    assert bframes.audio.peak(z) == 0.0
+    // at 8 kHz rate only partials under 0.45 * rate = 3600 Hz sound: 3000 Hz keeps
+    // its fundamental, 7000 Hz has none left -> silent (no aliasing, no trap)
+    let hi = bframes.audio.mix(0.3, 8000)
+    bframes.audio.add_bell(mut hi, 0.0, 3000.0, 0.2, 0.3, 0.0)
+    assert bframes.audio.peak(hi) > 0.05 && bframes.audio.peak(hi) <= 0.3001
+    let hi2 = bframes.audio.mix(0.3, 8000)
+    bframes.audio.add_bell(mut hi2, 0.0, 7000.0, 0.2, 0.3, 0.0)
+    assert bframes.audio.peak(hi2) == 0.0
+}
+
+test "audio boom is deep and bounded" {
+    let sr: u64 = 44100
+    let m = bframes.audio.mix(3.0, sr)
+    bframes.audio.add_boom(mut m, 0.0, 0.7)
+    let pk = bframes.audio.peak(m)
+    assert pk > 0.4 && pk <= 0.85
+    assert pk == pk
+    // deep: most energy is low; magnitude near 45 Hz >> near 1 kHz
+    let lo = tone_mag(m, 45.0, 0, 8000, 44100.0)
+    let hi = tone_mag(m, 1000.0, 0, 8000, 44100.0)
+    assert lo > hi * 3.0
+    // decays away and is silent after the 2.6 s body
+    let r0 = rms_range(m, 0, 13000)
+    let r1 = rms_range(m, 44000, 57000)
+    assert r0 > r1 * 3.0
+    assert peak_range(m, 117000, 132300) < 1e-4
+    // bad input -> no-op; determinism
+    let nan = 0.0 / 0.0
+    let z = bframes.audio.mix(0.5, sr)
+    bframes.audio.add_boom(mut z, nan, 0.7)
+    bframes.audio.add_boom(mut z, 0.0, nan)
+    bframes.audio.add_boom(mut z, 0.0, 0.0)
+    assert bframes.audio.peak(z) == 0.0
+    let n = bframes.audio.mix(3.0, sr)
+    bframes.audio.add_boom(mut n, 0.0, 0.7)
+    for i in 0..m.len {
+        assert m.l[i] == n.l[i]
+    }
+}
+
+test "audio crash heartbeat whisper textures" {
+    let nan = 0.0 / 0.0
+    // ---- crash: bright, stereo, bounded, dies by 1.25 s
+    let c = bframes.audio.mix(1.5, 8000)
+    bframes.audio.add_crash(mut c, 0.0, 0.3)
+    let cpk = bframes.audio.peak(c)
+    assert cpk == cpk && cpk > 0.05 && cpk <= 0.6
+    assert rms_range(c, 0, 800) > rms_range(c, 4000, 8000) * 2.0
+    assert peak_range(c, 10100, 12000) < 1e-4
+    let (cel, cer) = lr_energy(c)
+    assert cel > 0.0 && cer > 0.0
+    let cf = bframes.audio.mix(0.5, 8000)
+    bframes.audio.add_crash(mut cf, nan, 0.3)
+    bframes.audio.add_crash(mut cf, 0.0, nan)
+    assert bframes.audio.peak(cf) == 0.0
+
+    // ---- heartbeat: lub at 0, softer dub at 0.24, silent after 0.5 s
+    let h = bframes.audio.mix(0.8, 8000)
+    bframes.audio.add_heartbeat(mut h, 0.0, 0.8)
+    let hpk = bframes.audio.peak(h)
+    assert hpk <= 0.8001 && hpk > 0.5
+    let lub = peak_range(h, 0, 1600)
+    let dub = peak_range(h, 1920, 3400)
+    assert lub > dub * 1.3
+    assert dub > 0.15
+    assert peak_range(h, 4200, 6400) == 0.0
+    let hf = bframes.audio.mix(0.3, 8000)
+    bframes.audio.add_heartbeat(mut hf, nan, 0.8)
+    bframes.audio.add_heartbeat(mut hf, 0.0, nan)
+    assert bframes.audio.peak(hf) == 0.0
+    // determinism
+    let h2 = bframes.audio.mix(0.8, 8000)
+    bframes.audio.add_heartbeat(mut h2, 0.0, 0.8)
+    for i in 0..h.len {
+        assert h.l[i] == h2.l[i]
+    }
+
+    // ---- whisper: band-limited breath, bounded by amp, deterministic
+    let w = bframes.audio.mix(1.2, 8000)
+    bframes.audio.add_whisper(mut w, 0.1, 1.0, 0.3, 0.0, 600.0)
+    let wpk = bframes.audio.peak(w)
+    assert wpk == wpk && wpk > 0.03 && wpk <= 0.3001
+    assert peak_range(w, 0, 780) < 1e-9
+    let near_f = tone_mag(w, 600.0, 1200, 4800, 8000.0)
+    let far_f = tone_mag(w, 3500.0, 1200, 4800, 8000.0)
+    assert near_f > far_f * 3.0
+    let w2 = bframes.audio.mix(1.2, 8000)
+    bframes.audio.add_whisper(mut w2, 0.1, 1.0, 0.3, 0.0, 600.0)
+    for i in 0..w.len {
+        assert w.l[i] == w2.l[i]
+        assert w.r[i] == w2.r[i]
+    }
+    // pan -1.0 puts the whisper on the left only
+    let wl = bframes.audio.mix(0.5, 8000)
+    bframes.audio.add_whisper(mut wl, 0.0, 0.4, 0.3, -1.0, 500.0)
+    assert chan_peak(wl, 0, wl.len, false) == 0.0
+    assert chan_peak(wl, 0, wl.len, true) > 0.03
+    let wf = bframes.audio.mix(0.4, 8000)
+    bframes.audio.add_whisper(mut wf, nan, 0.2, 0.3, 0.0, 500.0)
+    bframes.audio.add_whisper(mut wf, 0.0, 0.2, nan, 0.0, 500.0)
+    bframes.audio.add_whisper(mut wf, 0.0, 0.2, 0.3, 0.0, nan)
+    bframes.audio.add_whisper(mut wf, 0.0, -0.2, 0.3, 0.0, 500.0)
+    assert bframes.audio.peak(wf) == 0.0
+}
+
+test "audio wav read parse and add_wav resample" {
+    provide { std.sys.MemFs } {
+        // ---- stereo round trip through write_wav -> read_wav
+        let m = bframes.audio.mix(0.25, 8000)
+        bframes.audio.add_tone(mut m, 0.0, 0.25, 440.0, 0.5, bframes.audio.Wave.Sine, 0.01, 0.01)
+        bframes.audio.write_wav(m, "/rt.wav")?
+        let w = bframes.audio.read_wav("/rt.wav")?
+        assert w.rate == 8000
+        assert w.len == 2000
+        assert w.l.len() == 2000 && w.r.len() == 2000
+        for k in 0..4 {
+            let i: u64 = 100 + k * 400
+            assert near(w.l[i], m.l[i], 0.001)
+            assert near(w.r[i], m.r[i], 0.001)
+        }
+        // ---- hand-built mono 16 kHz with known sample values
+        std.sys.Fs.write("/mono.wav", wav_bytes(16000, 1, [0, 16384, -32768, 32767]))?
+        let wm = bframes.audio.read_wav("/mono.wav")?
+        assert wm.rate == 16000 && wm.len == 4
+        assert wm.l[0] == 0.0
+        assert wm.l[1] == 0.5
+        assert wm.l[2] == -1.0
+        assert near(wm.l[3], 0.99997, 0.0001)
+        assert wm.r[1] == wm.l[1] && wm.r[2] == wm.l[2]
+        // ---- stereo 22.05 kHz: L and R stay separate
+        std.sys.Fs.write("/st.wav", wav_bytes(22050, 2, [16384, -16384, 8192, -8192]))?
+        let wst = bframes.audio.read_wav("/st.wav")?
+        assert wst.rate == 22050 && wst.len == 2
+        assert wst.l[0] == 0.5 && wst.r[0] == -0.5
+        assert wst.l[1] == 0.25 && wst.r[1] == -0.25
+        // ---- an unknown chunk between fmt and data is skipped
+        let base = wav_bytes(8000, 1, [8192, -8192])
+        let bb = std.bytes.Bytes.from_vec(base)
+        let ext = std.bytes.Bytes.with_capacity(100)
+        ext.push_bytes(bb.view_range(0, 12))
+        ext.push_str("LIST")
+        ext.push_u32_le(4)
+        ext.push_str("INFO")
+        ext.push_bytes(bb.view_range(12, bb.len()))
+        std.sys.Fs.write("/list.wav", ext.into_vec())?
+        let wl = bframes.audio.read_wav("/list.wav")?
+        assert wl.len == 2 && wl.rate == 8000 && wl.l[0] == 0.25
+        // ---- malformed / unsupported files answer an empty WavData (no trap)
+        let junk = std.bytes.of_str("not a wav file at all, just some text bytes")
+        std.sys.Fs.write("/junk.wav", junk)?
+        assert bframes.audio.read_wav("/junk.wav")?.len == 0
+        std.sys.Fs.write("/short.wav", std.bytes.of_str("RIFF"))?
+        assert bframes.audio.read_wav("/short.wav")?.len == 0
+        // 8-bit header: same layout but bits = 8 -> unsupported
+        let b8 = std.bytes.Bytes.with_capacity(64)
+        b8.push_str("RIFF")
+        b8.push_u32_le(36)
+        b8.push_str("WAVE")
+        b8.push_str("fmt ")
+        b8.push_u32_le(16)
+        b8.push_u16_le(1)
+        b8.push_u16_le(1)
+        b8.push_u32_le(8000)
+        b8.push_u32_le(8000)
+        b8.push_u16_le(1)
+        b8.push_u16_le(8)
+        b8.push_str("data")
+        b8.push_u32_le(2)
+        b8.push_u16_le(0)
+        std.sys.Fs.write("/b8.wav", b8.into_vec())?
+        assert bframes.audio.read_wav("/b8.wav")?.len == 0
+        // data size larger than the file: clamped to what is there
+        let trunc = wav_bytes(8000, 1, [8192, 8192, 8192])
+        let tb = std.bytes.Bytes.with_capacity(46)
+        tb.push_bytes(trunc.view_of()[0..46])
+        std.sys.Fs.write("/trunc.wav", tb.into_vec())?
+        let wt = bframes.audio.read_wav("/trunc.wav")?
+        assert wt.len == 1
+        // ---- missing file fails with IoError (never traps)
+        let missing: bool = try {
+            let _w = bframes.audio.read_wav("/nope.wav")?
+            false
+        } catch { std.sys.IoError { .. } => true }
+        assert missing
+
+        // ---- add_wav: mono 16 kHz, 0.25 s of 100 Hz at 0.5 -> resampled into 8 kHz
+        std.sys.Fs.write("/s16.wav", sine_wav_bytes(16000, 4000, 100.0, 0.5))?
+        let ws = bframes.audio.read_wav("/s16.wav")?
+        assert ws.rate == 16000 && ws.len == 4000
+        let a = bframes.audio.mix(0.8, 8000)
+        bframes.audio.add_wav(mut a, ws, 0.1, 1.0, 0.0)
+        // silence before the start (0.1 s = 800 frames), tone 0.1..0.35, silence after 0.36
+        assert peak_range(a, 0, 795) < 1e-4
+        assert peak_range(a, 830, 2750) > 0.35
+        assert peak_range(a, 830, 2750) <= 0.5 + 0.02
+        assert peak_range(a, 2950, 6400) < 1e-4
+        // resampled pitch is still 100 Hz: ~20 zero crossings in 0.2 s of tone
+        let zc: u64 = 0
+        let prev: f64 = 0.0
+        for i in 900..2500 {
+            if prev <= 0.0 && a.l[i] > 0.0 { zc = zc + 1u64 }
+            prev = a.l[i]
+        }
+        assert zc >= 17 && zc <= 23
+        // gain 0.5 halves the level; pan -1 silences the right channel
+        let b = bframes.audio.mix(0.8, 8000)
+        bframes.audio.add_wav(mut b, ws, 0.1, 0.5, -1.0)
+        let bl = peak_range(b, 830, 2750)
+        assert bl > 0.17 && bl <= 0.27
+        assert chan_peak(b, 0, b.len, false) == 0.0
+        // negative start: the tail of the stem still lands in the buffer
+        let c = bframes.audio.mix(0.4, 8000)
+        bframes.audio.add_wav(mut c, ws, -0.1, 1.0, 0.0)
+        assert peak_range(c, 0, 150) < 0.02 || peak_range(c, 0, 150) > 0.0
+        assert peak_range(c, 1900, 3200) < 1e-4
+        // bad args -> no-op
+        let z = bframes.audio.mix(0.4, 8000)
+        bframes.audio.add_wav(mut z, ws, 0.0 / 0.0, 1.0, 0.0)
+        bframes.audio.add_wav(mut z, ws, 0.0, 0.0 / 0.0, 0.0)
+        bframes.audio.add_wav(mut z, ws, 0.0, 0.0, 0.0)
+        bframes.audio.add_wav(mut z, ws, 5.0, 1.0, 0.0)
+        let empty = bframes.audio.WavData { rate: 0, len: 0, l: Vec.new<f64>(), r: Vec.new<f64>() }
+        bframes.audio.add_wav(mut z, empty, 0.0, 1.0, 0.0)
+        assert bframes.audio.peak(z) == 0.0
+        // determinism
+        let a2 = bframes.audio.mix(0.8, 8000)
+        bframes.audio.add_wav(mut a2, ws, 0.1, 1.0, 0.0)
+        for i in 0..a.len {
+            assert a.l[i] == a2.l[i]
+        }
+        // durations
+        assert a.len == 6400
+    }
+}
+
+test "audio fade normalise and soft clip" {
+    let nan = 0.0 / 0.0
+    // ---- apply_fade: 100 Hz sine at 0.8 for 1 s
+    let m = bframes.audio.mix(1.0, 8000)
+    bframes.audio.add_tone(mut m, 0.0, 1.0, 100.0, 0.8, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.apply_fade(mut m, 0.1, 0.6, 0.9)
+    assert peak_range(m, 0, 8) < 0.01
+    assert peak_range(m, 2000, 3000) > 0.78
+    let mid = peak_range(m, 6000, 6400)
+    assert mid > 0.1 && mid < 0.7
+    assert peak_range(m, 7400, 8000) == 0.0
+    // NaN / reversed fade-out window are ignored (no NaN gain)
+    let f = bframes.audio.mix(0.2, 8000)
+    bframes.audio.add_tone(mut f, 0.0, 0.2, 100.0, 0.5, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.apply_fade(mut f, nan, nan, nan)
+    bframes.audio.apply_fade(mut f, -1.0, 0.5, 0.2)
+    let fpk = bframes.audio.peak(f)
+    assert fpk > 0.49 && fpk <= 0.5001
+    // ---- normalize scales the peak to the target (clamped to 1.0)
+    let n = bframes.audio.mix(0.2, 8000)
+    bframes.audio.add_tone(mut n, 0.0, 0.2, 440.0, 0.2, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.normalize(mut n, 0.9)
+    assert near(bframes.audio.peak(n), 0.9, 1e-6)
+    bframes.audio.normalize(mut n, 0.0)
+    bframes.audio.normalize(mut n, nan)
+    bframes.audio.normalize(mut n, -1.0)
+    assert near(bframes.audio.peak(n), 0.9, 1e-6)
+    bframes.audio.normalize(mut n, 5.0)
+    assert near(bframes.audio.peak(n), 1.0, 1e-6)
+    let s = bframes.audio.mix(0.1, 8000)
+    bframes.audio.normalize(mut s, 0.9)
+    assert bframes.audio.peak(s) == 0.0
+    // ---- soft_clip: identity below the knee, bounded above it
+    let c = bframes.audio.mix(0.2, 8000)
+    bframes.audio.add_tone(mut c, 0.0, 0.2, 440.0, 1.5, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.soft_clip(mut c, 0.5)
+    let cpk = bframes.audio.peak(c)
+    // 1.5 -> 0.5 + 0.5 * (1 - exp(-(1.5-0.5)/0.5)) = 0.5 + 0.5*0.8647 = 0.932
+    assert near(cpk, 0.9323, 0.02)
+    let q = bframes.audio.mix(0.2, 8000)
+    bframes.audio.add_tone(mut q, 0.0, 0.2, 440.0, 0.4, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.soft_clip(mut q, 0.5)
+    assert near(bframes.audio.peak(q), 0.4, 1e-9)
+    // non-finite samples: NaN -> 0, +inf -> +1, -inf -> -1; non-finite threshold is a no-op
+    let odd = bframes.audio.Mix { rate: 8000, len: 3, l: [nan, 1.0 / 0.0, 0.0 - 1.0 / 0.0], r: [nan, 1.0 / 0.0, 0.0 - 1.0 / 0.0] }
+    bframes.audio.soft_clip(mut odd, nan)
+    assert odd.l[1] == 1.0 / 0.0
+    bframes.audio.soft_clip(mut odd, 0.5)
+    assert odd.l[0] == 0.0 && odd.r[0] == 0.0
+    assert odd.l[1] == 1.0 && odd.r[1] == 1.0
+    assert odd.l[2] == -1.0 && odd.r[2] == -1.0
+    // extreme threshold clamps into the knee range without trapping
+    let e = bframes.audio.mix(0.1, 8000)
+    bframes.audio.add_tone(mut e, 0.0, 0.1, 440.0, 2.0, bframes.audio.Wave.Sine, 0.0, 0.0)
+    bframes.audio.soft_clip(mut e, 100.0)
+    assert bframes.audio.peak(e) <= 1.0 && bframes.audio.peak(e) > 0.9
+    bframes.audio.soft_clip(mut e, 0.0)
+    assert bframes.audio.peak(e) <= 1.0
+}

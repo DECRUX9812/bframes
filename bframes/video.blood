@@ -1,0 +1,798 @@
+namespace bframes.video
+
+// ============================================================================
+// bframes.video — the frame loop: scene tree -> raw RGB24 -> file, the tiny
+// per-video CLI every video's `main` forwards to, and the pure-Blood ffmpeg
+// encoding / parallel-chunk / concat helpers behind the `bframes` CLI.
+//
+// PUBLIC API (contract from stubs/bframes/video.blood, signatures unchanged)
+//   @derive(Copy) struct Spec { width, height, fps, frames }
+//   spec(w, h, fps, frames) -> Spec
+//   Spec.seconds(s) -> f64                       seconds = frames / fps (0 when fps == 0)
+//   Spec.frame(s, i) -> bframes.anim.Frame       { index: i, fps, total: frames }
+//   render_range(out_path, spec, fonts, draw, start, count) needs Fs fails IoError
+//   render_raw(out_path, spec, fonts, draw) needs Fs fails IoError
+//   still_ppm(out_path, spec, fonts, draw, frame_index) needs Fs fails IoError
+//   run_cli(spec, font_paths, draw, program) needs { Fs, Env, Stdio } fails IoError
+//
+// EXTRA public helpers (not in the stub, additive only)
+//   Spec.count(s, start, count) -> u64           frames render_range will write
+//   clamped_frame(s, i) -> u64                   frame index clamped to 0..frames-1
+//   usage_text(program) -> str                   the per-video CLI usage block
+//   struct Chunk { index, start, count } (+ Copy)
+//   plan_chunks(frames, workers) -> Vec<Chunk>   contiguous split for parallel renders
+//   concat_files(chunks: [str], out_path) -> u64 needs Fs fails IoError
+//   raw_frame_size(width, height) -> Option<u64> width*height*3 checked (None on 0/overflow)
+//   ffmpeg_argv(raw, w, h, fps, out_mp4, audio: Option<str>, crf, preset) -> Vec<str>
+//   encode_mp4(raw_path, w, h, fps, out_mp4, audio_path: Option<str>, crf)
+//       needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError }
+//   encode_mp4_with(..., preset: str)            same, explicit x264 preset
+//
+// Raw output: frames [start, min(start + count, spec.frames)) concatenated,
+// RGB24 row-major (width * height * 3 bytes per frame), no header. Every frame
+// starts from a black canvas, then draw(spec.frame(i)) is rasterised on top by
+// bframes.render.draw. Bytes are streamed one frame at a time to the output
+// file descriptor (no whole-video buffer in memory).
+//
+// run_cli exit contract: `info` prints "<w> <h> <fps> <frames>\n" and returns
+// success; `raw`, `range`, `still` render and return success; no args, an
+// unknown command, a missing path or an unparsable number print usage (or the
+// specific problem) to stderr and fail with IoError so the video's `main`
+// returns non-zero. I/O failures propagate as IoError. Nothing traps.
+// ============================================================================
+
+@derive(Copy)
+pub struct Spec {
+    pub width: u64
+    pub height: u64
+    pub fps: u64
+    pub frames: u64
+}
+
+pub fn spec(w: u64, h: u64, fps: u64, frames: u64) -> Spec {
+    Spec { width: w, height: h, fps: fps, frames: frames }
+}
+
+pub fn Spec.seconds(s: Spec) -> f64 {
+    if s.fps == 0 { 0.0 } else { s.frames.to_f64() / s.fps.to_f64() }
+}
+
+pub fn Spec.frame(s: Spec, i: u64) -> bframes.anim.Frame {
+    bframes.anim.Frame { index: i, fps: s.fps, total: s.frames }
+}
+
+// How many frames render_range(start, count) actually renders: indices are
+// clamped to [0, frames), so a range running past the end is cut short.
+pub fn Spec.count(s: Spec, start: u64, count: u64) -> u64 {
+    if start >= s.frames || count == 0 {
+        0
+    } else if count > s.frames - start {
+        s.frames - start
+    } else {
+        count
+    }
+}
+
+// Clamps a requested still index into 0..frames-1 (0 for an empty spec).
+pub fn clamped_frame(s: Spec, i: u64) -> u64 {
+    if s.frames == 0 {
+        0
+    } else if i >= s.frames {
+        s.frames - 1
+    } else {
+        i
+    }
+}
+
+// Renders frames [start, start + count) as raw RGB24 (width*height*3 bytes per frame) to out_path.
+// Frames whose index is >= spec.frames are skipped (the file is simply shorter).
+pub fn render_range(out_path: str, spec: Spec, fonts: [bframes.text.Font], draw: (bframes.anim.Frame) -> bframes.scene.Node, start: u64, count: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Truncate/create up front: an empty range still leaves a valid 0-byte file.
+    let fd = std.sys.Fs.open(out_path, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let n = spec.count(start, count)
+    if n == 0 || spec.width == 0 || spec.height == 0 { return }
+    let c = bframes.canvas.new(spec.width, spec.height)
+    let black = bframes.color.black()
+    let i: u64 = 0
+    while i < n {
+        bframes.canvas.fill(mut c, black)
+        let root = draw(spec.frame(start + i))
+        bframes.render.draw(mut c, root, fonts)
+        std.sys.Fs.write_all(fd, c.px.view_of())?
+        i += 1
+    }
+}
+
+// Renders all frames [0, spec.frames) as raw RGB24 to out_path.
+pub fn render_raw(out_path: str, spec: Spec, fonts: [bframes.text.Font], draw: (bframes.anim.Frame) -> bframes.scene.Node) needs { std.sys.Fs } fails { std.sys.IoError } {
+    render_range(out_path, spec, fonts, draw, 0, spec.frames)?
+}
+
+// Renders one frame and writes it as a binary PPM (P6) to out_path.
+// `frame_index` is clamped to the last frame when it is past the end.
+pub fn still_ppm(out_path: str, spec: Spec, fonts: [bframes.text.Font], draw: (bframes.anim.Frame) -> bframes.scene.Node, frame_index: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = bframes.canvas.new(spec.width, spec.height)
+    bframes.canvas.fill(mut c, bframes.color.black())
+    let idx = clamped_frame(spec, frame_index)
+    let root = draw(spec.frame(idx))
+    bframes.render.draw(mut c, root, fonts)
+    bframes.canvas.write_ppm(c, out_path)?
+}
+
+// ----------------------------------------------------------------------------
+// CLI
+// ----------------------------------------------------------------------------
+
+pub fn usage_text(program: str) -> str {
+    "usage: $program <command> [args]\n  raw <out.raw>                  render every frame as raw RGB24\n  raw <out.raw> <start> <count>  render frames [start, start + count)\n  still <frame_index> <out.ppm>  render one frame as binary PPM (P6)\n  info                           print \"<width> <height> <fps> <frames>\"\n"
+}
+
+priv fn arg(i: u64) -> str needs { std.sys.Env } {
+    std.sys.Env.arg(i) ?? ""
+}
+
+priv fn parse_u64_arg(s: str) -> Option<u64> {
+    try {
+        let v = std.num.parse_u64(s)?
+        Option.Some(v)
+    } catch {
+        _ => Option.None
+    }
+}
+
+priv fn cli_error(where: str) -> std.sys.IoError {
+    std.sys.IoError { kind: std.sys.IoKind.Invalid, path: where.clone() }
+}
+
+priv fn load_fonts(paths: [str]) -> Vec<bframes.text.Font> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<bframes.text.Font> = []
+    let i: u64 = 0
+    while i < paths.len() {
+        let f = bframes.text.load(paths[i])?
+        out.push(f)
+        i += 1
+    }
+    out
+}
+
+// The one call a video's `main` makes. Args (std.sys.Env.arg(0) is the first user argument):
+//   raw <out.raw>                     render every frame to out.raw
+//   raw <out.raw> <start> <count>     render a frame range to out.raw
+//   still <frame_index> <out.ppm>     render one frame as PPM
+//   info                              print "<width> <height> <fps> <frames>\n" on stdout
+//   (none)                            usage to stderr
+// `program` is the binary's display name (e.g. "hello").
+// Invalid or missing arguments print the problem and usage to stderr, touch no
+// output file and fail with IoError (so a `main` with `catch { IoError => 1 }`
+// exits non-zero). Real I/O failures propagate as IoError.
+pub fn run_cli(spec: Spec, font_paths: [str], draw: (bframes.anim.Frame) -> bframes.scene.Node, program: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = arg(0)
+    if cmd == "info" {
+        std.sys.Stdio.write_out("${spec.width} ${spec.height} ${spec.fps} ${spec.frames}\n")?
+        return
+    }
+    if cmd == "raw" {
+        let out_path = arg(1)
+        if out_path == "" {
+            std.sys.Stdio.eprintln("$program: raw needs an output path")
+            std.sys.Stdio.eprintln(usage_text(program))
+            fail cli_error("usage")
+        }
+        let s2 = arg(2)
+        let s3 = arg(3)
+        if s2 != "" || s3 != "" {
+            if s2 == "" || s3 == "" {
+                std.sys.Stdio.eprintln("$program: raw <out.raw> <start> <count> needs both start and count")
+                std.sys.Stdio.eprintln(usage_text(program))
+                fail cli_error("usage")
+            }
+            let .Some(start) = parse_u64_arg(s2) else {
+                std.sys.Stdio.eprintln("$program: invalid start frame '$s2'")
+                std.sys.Stdio.eprintln(usage_text(program))
+                fail cli_error("usage")
+            }
+            let .Some(count) = parse_u64_arg(s3) else {
+                std.sys.Stdio.eprintln("$program: invalid frame count '$s3'")
+                std.sys.Stdio.eprintln(usage_text(program))
+                fail cli_error("usage")
+            }
+            let n = spec.count(start, count)
+            std.sys.Stdio.eprintln("$program: rendering $n frame(s) [${start}, ${start + n}) at ${spec.width}x${spec.height} -> $out_path")
+            let fonts = load_fonts(font_paths)?
+            render_range(out_path, spec, fonts, draw, start, count)?
+            return
+        }
+        std.sys.Stdio.eprintln("$program: rendering ${spec.frames} frame(s) at ${spec.width}x${spec.height} @ ${spec.fps} fps -> $out_path")
+        let fonts = load_fonts(font_paths)?
+        render_raw(out_path, spec, fonts, draw)?
+        return
+    }
+    if cmd == "still" {
+        let f = arg(1)
+        let out_path = arg(2)
+        if f == "" || out_path == "" {
+            std.sys.Stdio.eprintln("$program: still needs <frame_index> <out.ppm>")
+            std.sys.Stdio.eprintln(usage_text(program))
+            fail cli_error("usage")
+        }
+        let .Some(idx) = parse_u64_arg(f) else {
+            std.sys.Stdio.eprintln("$program: invalid frame index '$f'")
+            std.sys.Stdio.eprintln(usage_text(program))
+            fail cli_error("usage")
+        }
+        std.sys.Stdio.eprintln("$program: rendering still frame ${clamped_frame(spec, idx)} -> $out_path")
+        let fonts = load_fonts(font_paths)?
+        still_ppm(out_path, spec, fonts, draw, idx)?
+        return
+    }
+    if cmd != "" {
+        std.sys.Stdio.eprintln("$program: unknown command '$cmd'")
+    }
+    std.sys.Stdio.eprintln(usage_text(program))
+    fail cli_error("usage")
+}
+
+// ----------------------------------------------------------------------------
+// parallel render helpers (pure Blood; used by the bframes CLI and tools/)
+// ----------------------------------------------------------------------------
+
+// One contiguous frame range rendered by a worker process.
+@derive(Copy)
+pub struct Chunk {
+    pub index: u64
+    pub start: u64
+    pub count: u64
+}
+
+// Splits `frames` frames into `workers` contiguous ranges (the first
+// `frames % workers` ranges get one extra frame). workers == 0 is treated as
+// 1; workers > frames is clamped to frames; frames == 0 yields an empty plan.
+pub fn plan_chunks(frames: u64, workers: u64) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    if frames == 0 { return out }
+    let w = if workers == 0 { 1 } else if workers > frames { frames } else { workers }
+    let base = frames / w
+    let rem = frames % w
+    let start: u64 = 0
+    let k: u64 = 0
+    while k < w {
+        let n = if k < rem { base + 1 } else { base }
+        out.push(Chunk { index: k, start: start, count: n })
+        start += n
+        k += 1
+    }
+    out
+}
+
+priv fn append_file_to(dst: std.os.Fd, src_path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src = std.sys.Fs.open(src_path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move src)
+    let buf = std.bytes.Bytes.with_capacity(4 * 1024 * 1024)
+    let total: u64 = 0
+    loop {
+        let n = std.sys.Fs.read_some(src, mut buf)?
+        if n == 0 { break }
+        std.sys.Fs.write_all(dst, buf.view_of())?
+        total += n
+        buf.clear()
+    }
+    total
+}
+
+// Copies each file in `chunks` into out_path in order (truncating/creating
+// out_path) and returns the total number of bytes written. Streams in 4 MiB
+// blocks, so memory stays O(1) in the video size.
+pub fn concat_files(chunks: [str], out_path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dst = std.sys.Fs.open(out_path, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move dst)
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < chunks.len() {
+        total += append_file_to(dst, chunks[i])?
+        i += 1
+    }
+    total
+}
+
+// ----------------------------------------------------------------------------
+// ffmpeg encoding (the only external program bframes runs)
+// ----------------------------------------------------------------------------
+
+priv fn mul_u64(a: u64, b: u64) -> Option<u64> {
+    let r: Option<u64> = try {
+        let v = a.checked_mul(b)?
+        Option.Some(v)
+    } catch {
+        std.Overflow { .. } => Option.None
+    }
+    r
+}
+
+// Bytes per raw RGB24 frame: width * height * 3, or None when that would
+// overflow u64 or either dimension is 0.
+pub fn raw_frame_size(width: u64, height: u64) -> Option<u64> {
+    if width == 0 || height == 0 { return Option.None }
+    let .Some(px) = mul_u64(width, height) else { return Option.None }
+    mul_u64(px, 3)
+}
+
+// Builds the full ffmpeg argv (program first) for raw RGB24 frames ->
+// H.264/AAC MP4: libx264, preset, CRF (default caller CRF 18), yuv420p,
+// +faststart; odd dimensions get a 1-pixel pad filter so yuv420p stays valid;
+// audio Some(wav) is encoded AAC 192k and trimmed to the shortest stream.
+pub fn ffmpeg_argv(raw_path: str, width: u64, height: u64, fps: u64, out_mp4: str, audio_path: Option<str>, crf: u64, preset: str) -> Vec<str> {
+    let a: Vec<str> = []
+    a.push("ffmpeg")
+    a.push("-y")
+    a.push("-hide_banner")
+    a.push("-loglevel")
+    a.push("error")
+    a.push("-nostdin")
+    a.push("-f")
+    a.push("rawvideo")
+    a.push("-pix_fmt")
+    a.push("rgb24")
+    a.push("-s")
+    a.push("${width}x${height}")
+    a.push("-r")
+    a.push("$fps")
+    a.push("-i")
+    a.push(raw_path.clone())
+    if audio_path is .Some(ap) {
+        a.push("-i")
+        a.push(ap.clone())
+    }
+    a.push("-c:v")
+    a.push("libx264")
+    a.push("-preset")
+    a.push(preset.clone())
+    a.push("-crf")
+    a.push("$crf")
+    a.push("-pix_fmt")
+    a.push("yuv420p")
+    if width % 2 == 1 || height % 2 == 1 {
+        a.push("-vf")
+        a.push("pad=ceil(iw/2)*2:ceil(ih/2)*2")
+    }
+    a.push("-movflags")
+    a.push("+faststart")
+    if audio_path.is_some() {
+        a.push("-c:a")
+        a.push("aac")
+        a.push("-b:a")
+        a.push("192k")
+        a.push("-shortest")
+    }
+    a.push(out_mp4.clone())
+    a
+}
+
+priv fn invalid_io(path: str) -> std.sys.IoError {
+    std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path.clone() }
+}
+
+priv fn exit_code(o: std.sys.Output) -> i64 {
+    match o.status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        _ => 0 - 1,
+    }
+}
+
+// Encodes raw RGB24 frames at raw_path to an H.264 MP4 with ffmpeg (defaults:
+// crf 18, preset "medium", audio optional). Reports problems on stderr and
+// never traps: bad dimensions, missing/odd-sized raw files, missing audio
+// files and a failing ffmpeg all fail with IoError after printing why.
+pub fn encode_mp4(raw_path: str, w: u64, h: u64, fps: u64, out_mp4: str, audio_path: Option<str>, crf: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    encode_mp4_with(raw_path, w, h, fps, out_mp4, audio_path, crf, "medium")?
+}
+
+// Same as encode_mp4 with an explicit x264 preset ("ultrafast" .. "veryslow").
+pub fn encode_mp4_with(raw_path: str, w: u64, h: u64, fps: u64, out_mp4: str, audio_path: Option<str>, crf: u64, preset: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if w == 0 || h == 0 || fps == 0 {
+        std.sys.Stdio.eprintln("bframes encode: width, height and fps must be > 0 (got ${w}x${h} @ ${fps} fps)")
+        fail invalid_io(raw_path)
+    }
+    if raw_path == "" || out_mp4 == "" {
+        std.sys.Stdio.eprintln("bframes encode: raw input and mp4 output paths must be non-empty")
+        fail invalid_io(raw_path)
+    }
+    let .Some(frame_bytes) = raw_frame_size(w, h) else {
+        std.sys.Stdio.eprintln("bframes encode: resolution ${w}x${h} is too large")
+        fail invalid_io(raw_path)
+    }
+    let st = std.sys.Fs.stat(raw_path)?
+    if st.len == 0 {
+        std.sys.Stdio.eprintln("bframes encode: raw input '$raw_path' is empty (no frames)")
+        fail invalid_io(raw_path)
+    }
+    if st.len % frame_bytes != 0 {
+        std.sys.Stdio.eprintln("bframes encode: raw input '$raw_path' is ${st.len} bytes, not a whole number of ${w}x${h} RGB24 frames (${frame_bytes} bytes each)")
+        fail invalid_io(raw_path)
+    }
+    if audio_path is .Some(ap) {
+        if ap == "" || !(std.sys.Fs.exists(ap)?) {
+            std.sys.Stdio.eprintln("bframes encode: audio file '$ap' does not exist")
+            fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: ap.clone() }
+        }
+    }
+    let argv = ffmpeg_argv(raw_path, w, h, fps, out_mp4, audio_path, crf, preset)
+    let cmd = std.sys.command("ffmpeg")
+    let i: u64 = 1
+    while i < argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+        i += 1
+    }
+    let res: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bframes encode: could not run 'ffmpeg' (is it on PATH?)")
+            Option.None
+        },
+        std.sys.Nonzero { output } => {
+            if output.stderr.len() > 0 {
+                std.sys.Stdio.write_err_bytes(output.stderr)?
+            }
+            std.sys.Stdio.eprintln("bframes encode: ffmpeg failed (exit ${exit_code(output)})")
+            Option.None
+        },
+    }
+    let .Some(out) = res else { fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 1 }, path: "ffmpeg".clone() } }
+    if out.stderr.len() > 0 {
+        std.sys.Stdio.write_err_bytes(out.stderr)?
+    }
+    if exit_code(out) != 0 {
+        std.sys.Stdio.eprintln("bframes encode: ffmpeg exited ${exit_code(out)}")
+        fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 1 }, path: "ffmpeg".clone() }
+    }
+    // Make sure the output actually landed.
+    let ost = std.sys.Fs.stat(out_mp4)?
+    if ost.len == 0 {
+        std.sys.Stdio.eprintln("bframes encode: ffmpeg reported success but '$out_mp4' is empty")
+        fail invalid_io(out_mp4)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// tests
+// ----------------------------------------------------------------------------
+
+priv fn test_draw(f: bframes.anim.Frame) -> bframes.scene.Node {
+    // Cheap scene for loop tests: a rect that moves with the frame index.
+    let x = f.index.to_f64() * 1.0
+    bframes.scene.rect(x, 0.0, 2.0, 2.0, bframes.color.hex("#ff2a3c"))
+}
+
+test "video spec seconds and frame" {
+    let s = bframes.video.spec(320, 180, 30, 90)
+    assert s.width == 320 && s.height == 180 && s.fps == 30 && s.frames == 90
+    assert s.seconds() == 3.0
+    assert bframes.video.spec(1, 1, 0, 10).seconds() == 0.0
+    let f = s.frame(17)
+    assert f.index == 17 && f.fps == 30 && f.total == 90
+    assert f.norm() > 0.18 && f.norm() < 0.20
+}
+
+test "video range clamping" {
+    let s = bframes.video.spec(8, 4, 10, 5)
+    assert s.count(0, 5) == 5
+    assert s.count(0, 99) == 5
+    assert s.count(3, 99) == 2
+    assert s.count(5, 1) == 0
+    assert s.count(9, 1) == 0
+    assert s.count(2, 0) == 0
+    assert bframes.video.clamped_frame(s, 0) == 0
+    assert bframes.video.clamped_frame(s, 4) == 4
+    assert bframes.video.clamped_frame(s, 77) == 4
+    assert bframes.video.clamped_frame(bframes.video.spec(8, 4, 10, 0), 77) == 0
+}
+
+test "video render_raw writes w*h*3 bytes per frame" {
+    provide { std.sys.MemFs } {
+        let s = bframes.video.spec(8, 4, 10, 3)
+        let fonts: Vec<bframes.text.Font> = []
+        bframes.video.render_raw("/all.raw", s, fonts, test_draw)?
+        let data = std.sys.Fs.read("/all.raw")?
+        assert data.len() == 3 * 8 * 4 * 3
+    }
+}
+
+test "video render_range writes only the requested window" {
+    provide { std.sys.MemFs } {
+        let s = bframes.video.spec(8, 4, 10, 5)
+        let fonts: Vec<bframes.text.Font> = []
+        bframes.video.render_range("/r.raw", s, fonts, test_draw, 1, 2)?
+        let data = std.sys.Fs.read("/r.raw")?
+        assert data.len() == 2 * 8 * 4 * 3
+        // A range past the end is cut at spec.frames.
+        bframes.video.render_range("/r2.raw", s, fonts, test_draw, 4, 10)?
+        assert std.sys.Fs.stat("/r2.raw")?.len == 8 * 4 * 3
+        // A range wholly past the end leaves an empty (but existing) file.
+        bframes.video.render_range("/r3.raw", s, fonts, test_draw, 5, 2)?
+        assert std.sys.Fs.stat("/r3.raw")?.len == 0
+        // Count 0 also leaves an empty file.
+        bframes.video.render_range("/r4.raw", s, fonts, test_draw, 2, 0)?
+        assert std.sys.Fs.stat("/r4.raw")?.len == 0
+    }
+}
+
+test "video frame content follows the draw function" {
+    // With the real rasteriser, frame 0 and frame 1 differ because test_draw moves.
+    provide { std.sys.MemFs } {
+        let s = bframes.video.spec(8, 4, 10, 2)
+        let fonts: Vec<bframes.text.Font> = []
+        bframes.video.render_raw("/content.raw", s, fonts, test_draw)?
+        let data = std.sys.Fs.read("/content.raw")?
+        let fb = 8 * 4 * 3
+        assert data.len() == 2 * fb
+        let diff = false
+        for i in 0..fb {
+            if data[i] != data[fb + i] { diff = true }
+        }
+        assert diff
+    }
+}
+
+test "video still_ppm writes a P6 header and one frame of pixels" {
+    provide { std.sys.MemFs } {
+        let s = bframes.video.spec(8, 4, 10, 3)
+        let fonts: Vec<bframes.text.Font> = []
+        bframes.video.still_ppm("/s.ppm", s, fonts, test_draw, 1)?
+        let data = std.sys.Fs.read("/s.ppm")?
+        assert data.len() == 11 + 8 * 4 * 3
+        assert data[0] == 'P'
+        assert data[1] == '6'
+        assert data[2] == '\n'
+        assert data[3] == '8'
+        assert data[4] == ' '
+        assert data[5] == '4'
+        assert data[6] == '\n'
+        assert data[7] == '2'
+        assert data[8] == '5'
+        assert data[9] == '5'
+        assert data[10] == '\n'
+        // A frame index past the end clamps to the last frame instead of failing.
+        bframes.video.still_ppm("/s2.ppm", s, fonts, test_draw, 999)?
+        assert std.sys.Fs.stat("/s2.ppm")?.len == 11 + 8 * 4 * 3
+    }
+}
+
+test "video run_cli info prints the spec on one line" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.Env.Test.push_arg("info")
+        let s = bframes.video.spec(320, 180, 30, 90)
+        let fonts: Vec<bframes.text.Font> = []
+        bframes.video.run_cli(s, [], test_draw, "demo")?
+        assert std.sys.Stdio.Capture.stdout_text()? == "320 180 30 90\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "video run_cli raw and range via args" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.Env.Test.push_arg("raw")
+        std.sys.Env.Test.push_arg("/cli.raw")
+        let s = bframes.video.spec(8, 4, 10, 4)
+        bframes.video.run_cli(s, [], test_draw, "demo")?
+        assert std.sys.Fs.stat("/cli.raw")?.len == 4 * 8 * 4 * 3
+
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("raw")
+        std.sys.Env.Test.push_arg("/range.raw")
+        std.sys.Env.Test.push_arg("2")
+        std.sys.Env.Test.push_arg("9")
+        bframes.video.run_cli(s, [], test_draw, "demo")?
+        assert std.sys.Fs.stat("/range.raw")?.len == 2 * 8 * 4 * 3
+    }
+}
+
+test "video run_cli still via args" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.Env.Test.push_arg("still")
+        std.sys.Env.Test.push_arg("1")
+        std.sys.Env.Test.push_arg("/cli.ppm")
+        let s = bframes.video.spec(8, 4, 10, 2)
+        bframes.video.run_cli(s, [], test_draw, "demo")?
+        assert std.sys.Fs.stat("/cli.ppm")?.len == 11 + 8 * 4 * 3
+    }
+}
+
+test "video run_cli bad args print usage to stderr, fail and write nothing" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
+        let s = bframes.video.spec(8, 4, 10, 4)
+        // No args at all -> usage on stderr + failure (non-zero exit for main).
+        let f0 = try { bframes.video.run_cli(s, [], test_draw, "demo")?; false } catch { std.sys.IoError { .. } => true }
+        assert f0
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: demo")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        // Unknown command.
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.push_arg("bogus")
+        let f1 = try { bframes.video.run_cli(s, [], test_draw, "demo")?; false } catch { std.sys.IoError { .. } => true }
+        assert f1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown command 'bogus'")
+        // raw without an output path.
+        std.sys.Env.Test.clear_args()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.push_arg("raw")
+        let f2 = try { bframes.video.run_cli(s, [], test_draw, "demo")?; false } catch { std.sys.IoError { .. } => true }
+        assert f2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: demo")
+        // raw with count but bad start, and raw with only start.
+        std.sys.Env.Test.clear_args()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.push_arg("raw")
+        std.sys.Env.Test.push_arg("/never.raw")
+        std.sys.Env.Test.push_arg("abc")
+        std.sys.Env.Test.push_arg("2")
+        let f3 = try { bframes.video.run_cli(s, [], test_draw, "demo")?; false } catch { std.sys.IoError { .. } => true }
+        assert f3
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid start")
+        assert std.sys.Fs.exists("/never.raw")? == false
+
+        std.sys.Env.Test.clear_args()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.push_arg("raw")
+        std.sys.Env.Test.push_arg("/never.raw")
+        std.sys.Env.Test.push_arg("2")
+        let f3b = try { bframes.video.run_cli(s, [], test_draw, "demo")?; false } catch { std.sys.IoError { .. } => true }
+        assert f3b
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("needs both start and count")
+        assert std.sys.Fs.exists("/never.raw")? == false
+
+        // still missing output, still bad index.
+        std.sys.Env.Test.clear_args()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.push_arg("still")
+        std.sys.Env.Test.push_arg("3")
+        let f4 = try { bframes.video.run_cli(s, [], test_draw, "demo")?; false } catch { std.sys.IoError { .. } => true }
+        assert f4
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: demo")
+
+        std.sys.Env.Test.clear_args()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.push_arg("still")
+        std.sys.Env.Test.push_arg("-1")
+        std.sys.Env.Test.push_arg("/x.ppm")
+        let f5 = try { bframes.video.run_cli(s, [], test_draw, "demo")?; false } catch { std.sys.IoError { .. } => true }
+        assert f5
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid frame index")
+        assert std.sys.Fs.exists("/x.ppm")? == false
+    }
+}
+
+test "video plan_chunks splits evenly and clamps" {
+    let p = bframes.video.plan_chunks(10, 3)
+    assert p.len() == 3
+    assert p[0].index == 0 && p[0].start == 0 && p[0].count == 4
+    assert p[1].index == 1 && p[1].start == 4 && p[1].count == 3
+    assert p[2].index == 2 && p[2].start == 7 && p[2].count == 3
+    // Sum of counts is always the frame total, ranges are contiguous.
+    let sum: u64 = 0
+    let next: u64 = 0
+    for c in p {
+        assert c.start == next
+        next += c.count
+        sum += c.count
+    }
+    assert sum == 10
+
+    // workers 0 behaves as 1; workers > frames clamps to frames.
+    assert bframes.video.plan_chunks(5, 0).len() == 1
+    assert bframes.video.plan_chunks(5, 0)[0].count == 5
+    let many = bframes.video.plan_chunks(3, 99)
+    assert many.len() == 3 && many[0].count == 1 && many[2].count == 1 && many[2].start == 2
+    assert bframes.video.plan_chunks(0, 4).len() == 0
+    // Exact division has no remainder chunk.
+    let q = bframes.video.plan_chunks(8, 4)
+    assert q.len() == 4 && q[0].count == 2 && q[3].start == 6
+    // Single worker gets the whole clip.
+    let one = bframes.video.plan_chunks(30, 1)
+    assert one.len() == 1 && one[0].start == 0 && one[0].count == 30
+}
+
+test "video raw_frame_size guards zero and overflow" {
+    assert bframes.video.raw_frame_size(320, 180) == Option.Some(172800)
+    assert bframes.video.raw_frame_size(0, 180) is .None
+    assert bframes.video.raw_frame_size(320, 0) is .None
+    assert bframes.video.raw_frame_size(18446744073709551615, 2) is .None
+    assert bframes.video.raw_frame_size(1, 1) == Option.Some(3)
+    assert bframes.video.raw_frame_size(4294967296, 4294967296) is .None
+}
+
+test "video ffmpeg argv shape" {
+    let a = bframes.video.ffmpeg_argv("work/a.raw", 320, 180, 30, "out/a.mp4", Option.None, 18, "medium")
+    assert a[0] == "ffmpeg"
+    assert a[1] == "-y"
+    assert a.contains("rawvideo")
+    assert a.contains("rgb24")
+    assert a.contains("320x180")
+    assert a.contains("30")
+    assert a.contains("libx264")
+    assert a.contains("yuv420p")
+    assert a.contains("+faststart")
+    assert a.contains("18")
+    assert a.contains("medium")
+    assert a.contains("-crf")
+    assert !a.contains("-c:a")
+    assert !a.contains("-shortest")
+    assert !a.contains("-vf")
+    assert a[a.len() - 1] == "out/a.mp4"
+    // No stray empty argument.
+    for x in a { assert x.len() > 0 }
+    // Audio muxing adds the second input, AAC and -shortest.
+    let b = bframes.video.ffmpeg_argv("work/a.raw", 1280, 720, 60, "out/b.mp4", Option.Some("work/mix.wav"), 23, "slow")
+    assert b.contains("work/mix.wav")
+    assert b.contains("-c:a")
+    assert b.contains("aac")
+    assert b.contains("-shortest")
+    assert b.contains("23")
+    assert b.contains("slow")
+    assert b.contains("1280x720")
+    // Odd dimensions get the pad filter.
+    let c = bframes.video.ffmpeg_argv("r.raw", 321, 181, 24, "o.mp4", Option.None, 18, "medium")
+    assert c.contains("-vf")
+    assert c.contains("pad=ceil(iw/2)*2:ceil(ih/2)*2")
+    // Only one odd side also triggers it.
+    let d = bframes.video.ffmpeg_argv("r.raw", 320, 181, 24, "o.mp4", Option.None, 18, "medium")
+    assert d.contains("-vf")
+}
+
+test "video concat_files joins chunks in order" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/c0.raw", b"AAA")?
+        std.sys.Fs.write("/c1.raw", b"BB")?
+        std.sys.Fs.write("/c2.raw", b"CCCC")?
+        let n = bframes.video.concat_files(["/c0.raw", "/c1.raw", "/c2.raw"], "/joined.raw")?
+        assert n == 9
+        let data = std.sys.Fs.read("/joined.raw")?
+        assert data.len() == 9
+        assert data[0] == 'A' && data[2] == 'A' && data[3] == 'B' && data[4] == 'B' && data[5] == 'C' && data[8] == 'C'
+        // Existing destination content is replaced, not appended to.
+        let n2 = bframes.video.concat_files(["/c1.raw"], "/joined.raw")?
+        assert n2 == 2
+        assert std.sys.Fs.read("/joined.raw")?.len() == 2
+        // Empty chunk list truncates to an empty file.
+        assert bframes.video.concat_files([], "/joined.raw")? == 0
+        assert std.sys.Fs.stat("/joined.raw")?.len == 0
+        // Missing chunk propagates the I/O failure (no trap).
+        let bad = try { bframes.video.concat_files(["/nope.raw"], "/joined.raw")?; false } catch { std.sys.IoError { .. } => true }
+        assert bad
+    }
+}
+
+test "video encode_mp4 rejects bad input without trapping" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Process.Test } {
+        // Zero dimensions / fps.
+        let z = try { bframes.video.encode_mp4("/r.raw", 0, 4, 10, "/o.mp4", Option.None, 18)?; false } catch { std.sys.IoError { .. } => true }
+        assert z
+        let z2 = try { bframes.video.encode_mp4("/r.raw", 8, 4, 0, "/o.mp4", Option.None, 18)?; false } catch { std.sys.IoError { .. } => true }
+        assert z2
+        // Empty paths.
+        let z3 = try { bframes.video.encode_mp4("", 8, 4, 10, "/o.mp4", Option.None, 18)?; false } catch { std.sys.IoError { .. } => true }
+        assert z3
+        let z3b = try { bframes.video.encode_mp4("/r.raw", 8, 4, 10, "", Option.None, 18)?; false } catch { std.sys.IoError { .. } => true }
+        assert z3b
+        // Absurd resolution overflows raw_frame_size -> clean failure.
+        let z3c = try { bframes.video.encode_mp4("/r.raw", 18446744073709551615, 2, 10, "/o.mp4", Option.None, 18)?; false } catch { std.sys.IoError { .. } => true }
+        assert z3c
+        // Missing raw file.
+        let z4 = try { bframes.video.encode_mp4("/nope.raw", 8, 4, 10, "/o.mp4", Option.None, 18)?; false } catch { std.sys.IoError { .. } => true }
+        assert z4
+        // Empty raw file.
+        std.sys.Fs.write("/empty.raw", b"")?
+        let z5 = try { bframes.video.encode_mp4("/empty.raw", 8, 4, 10, "/o.mp4", Option.None, 18)?; false } catch { std.sys.IoError { .. } => true }
+        assert z5
+        // Raw size not a multiple of w*h*3.
+        std.sys.Fs.write("/odd.raw", b"0123456789")?
+        let z6 = try { bframes.video.encode_mp4("/odd.raw", 8, 4, 10, "/o.mp4", Option.None, 18)?; false } catch { std.sys.IoError { .. } => true }
+        assert z6
+        // Missing audio file is caught before ffmpeg runs.
+        let one = std.bytes.Bytes.new()
+        one.resize(8 * 4 * 3, 0u8)
+        std.sys.Fs.write("/ok.raw", one.into_vec())?
+        let z7 = try { bframes.video.encode_mp4("/ok.raw", 8, 4, 10, "/o.mp4", Option.Some("/nope.wav"), 18)?; false } catch { std.sys.IoError { .. } => true }
+        assert z7
+    }
+}

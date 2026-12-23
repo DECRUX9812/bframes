@@ -1,0 +1,55 @@
+namespace hello
+
+// fframes hello-world, in Blood.
+// A 200x200 blue square travels on a timeline while a line of text prints the
+// frame index and time. Faithful port of dmtrKovalenko/fframes examples/hello-world.
+// 1920x1080, 30 fps, 10 s.
+
+fn spec() -> bframes.video.Spec {
+    bframes.video.spec(1920, 1080, 30, 300)
+}
+
+fn format_seconds(sec: f64) -> str {
+    let h = (sec * 100.0 + 0.5).to_i64()
+    let whole = h / 100
+    let frac = h % 100
+    if frac < 10 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+fn draw(f: bframes.anim.Frame) -> bframes.scene.Node {
+    let t = f.seconds()
+    let tx = bframes.anim.track([
+        bframes.anim.key(0.0, 0.0, .Linear),
+        bframes.anim.key(2.0, 200.0, .Linear),
+        bframes.anim.key(6.0, 750.0, .Linear),
+        bframes.anim.key(10.0, 1310.0, .Linear),
+    ]).value(t)
+    let ty = bframes.anim.track([
+        bframes.anim.key(0.0, 0.0, .Linear),
+        bframes.anim.key(2.0, 480.0, .Linear),
+        bframes.anim.key(6.0, -400.0, .Linear),
+        bframes.anim.key(10.0, 480.0, .Linear),
+    ]).value(t)
+    let square = bframes.scene.rect(400.0, 400.0, 200.0, 200.0, bframes.color.rgb(0, 0, 255)).moved(tx, ty)
+    let label = bframes.scene.text(100.0, 440.0, "This frame index: ${f.index}, second: ${format_seconds(t)}", 74.0, bframes.color.hex("#3b5563"))
+    bframes.scene.group([
+        bframes.scene.rect(0.0, 0.0, 1920.0, 1080.0, bframes.color.white()),
+        square,
+        label,
+    ])
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            bframes.video.run_cli(spec(), ["assets/fonts/openmono-kinky.bfont"], draw, "hello")?
+            0
+        } catch {
+            std.sys.IoError { .. } => 1
+        }
+    }
+}

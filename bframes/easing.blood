@@ -1,0 +1,270 @@
+namespace bframes.easing
+
+// ============================================================================
+// PUBLIC API
+// ============================================================================
+//   @derive(Copy, Eq) pub enum Easing { Linear, EaseIn, EaseOut, EaseInOut,
+//       Smooth, Hold, EaseInQuad, EaseOutQuad, EaseInOutQuad, EaseInCubic,
+//       EaseOutCubic, EaseInOutCubic, EaseInQuart, EaseOutQuart,
+//       EaseInOutQuart, EaseInExpo, EaseOutExpo, EaseInOutExpo, EaseInBack,
+//       EaseOutBack, EaseInOutBack, EaseOutElastic, EaseOutBounce }
+//   pub fn ease(e: Easing, t: f64) -> f64
+//   pub fn cubic_bezier(t: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64
+//
+// Extra public helpers (additive, not in the stub):
+//   pub fn clamp01(x: f64) -> f64
+//   pub fn easing_name(e: Easing) -> str
+//   pub fn easing_from_name(name: str) -> Option<Easing>
+//
+// Notes:
+//  - ease() clamps t to 0..1 and returns EXACTLY 0.0 at t <= 0 and EXACTLY 1.0
+//    at t >= 1 for every variant (including Back / Elastic / Bounce), so the
+//    endpoints never drift through floating-point rounding. Hold is 0 for every
+//    t < 1 and 1 at t >= 1.
+//  - cubic_bezier() solves x(s) = t on the CSS cubic-bezier curve through
+//    (0,0), (x1,y1), (x2,y2), (1,1) with Newton-Raphson and a bisection
+//    fallback, then returns y(s). Input t is clamped to 0..1 (exact 0/1 at the
+//    ends). x1/x2 are clamped into 0..1 so the solver always has a monotonic
+//    curve even if a caller passes out-of-range x control points. y1/y2 are
+//    NOT clamped: the result may overshoot outside 0..1 (back/ease-out curves).
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum Easing {
+    Linear
+    EaseIn
+    EaseOut
+    EaseInOut
+    Smooth
+    Hold
+    EaseInQuad
+    EaseOutQuad
+    EaseInOutQuad
+    EaseInCubic
+    EaseOutCubic
+    EaseInOutCubic
+    EaseInQuart
+    EaseOutQuart
+    EaseInOutQuart
+    EaseInExpo
+    EaseOutExpo
+    EaseInOutExpo
+    EaseInBack
+    EaseOutBack
+    EaseInOutBack
+    EaseOutElastic
+    EaseOutBounce
+}
+
+// Penner back-overshoot constants.
+const BACK_C1: f64 = 1.70158
+const BACK_C2: f64 = 2.5949095
+const BACK_C3: f64 = 2.70158
+// 2*pi/3, the elastic period constant.
+const ELASTIC_C4: f64 = 2.0943951023931953
+
+// Clamp to 0..1. NaN maps to 0.0.
+pub fn clamp01(x: f64) -> f64 {
+    if !(x > 0.0) { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+// Clamp t to 0..1. ease(e, 0) == 0 and ease(e, 1) == 1 exactly for every easing
+// (including Back / Elastic / Bounce at the endpoints); Hold is 0 until t reaches 1.
+pub fn ease(e: Easing, t: f64) -> f64 {
+    if !(t > 0.0) { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    match e {
+        .Linear => t
+        .EaseIn => 1.0 - std.f64.cos(t * std.f64.HALF_PI)
+        .EaseOut => std.f64.sin(t * std.f64.HALF_PI)
+        .EaseInOut => 0.5 - 0.5 * std.f64.cos(t * std.f64.PI)
+        .Smooth => t * t * (3.0 - 2.0 * t)
+        .Hold => 0.0
+        .EaseInQuad => t * t
+        .EaseOutQuad => 1.0 - (1.0 - t) * (1.0 - t)
+        .EaseInOutQuad => if t < 0.5 { 2.0 * t * t } else { 1.0 - 2.0 * (1.0 - t) * (1.0 - t) }
+        .EaseInCubic => t * t * t
+        .EaseOutCubic => 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+        .EaseInOutCubic => if t < 0.5 { 4.0 * t * t * t } else { 1.0 - 4.0 * (1.0 - t) * (1.0 - t) * (1.0 - t) }
+        .EaseInQuart => t * t * t * t
+        .EaseOutQuart => 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t) * (1.0 - t)
+        .EaseInOutQuart => if t < 0.5 {
+            8.0 * t * t * t * t
+        } else {
+            let f = 1.0 - t
+            1.0 - 8.0 * f * f * f * f
+        }
+        .EaseInExpo => std.f64.exp2(10.0 * t - 10.0)
+        .EaseOutExpo => 1.0 - std.f64.exp2(0.0 - 10.0 * t)
+        .EaseInOutExpo => if t < 0.5 {
+            0.5 * std.f64.exp2(20.0 * t - 10.0)
+        } else {
+            0.5 * (2.0 - std.f64.exp2(10.0 - 20.0 * t))
+        }
+        .EaseInBack => {
+            let u = t * t
+            BACK_C3 * u * t - BACK_C1 * u
+        }
+        .EaseOutBack => {
+            let u = t - 1.0
+            let u2 = u * u
+            1.0 + BACK_C3 * u2 * u + BACK_C1 * u2
+        }
+        .EaseInOutBack => {
+            let u = 2.0 * t
+            if t < 0.5 {
+                0.5 * u * u * ((BACK_C2 + 1.0) * u - BACK_C2)
+            } else {
+                let v = u - 2.0
+                0.5 * (v * v * ((BACK_C2 + 1.0) * v + BACK_C2) + 2.0)
+            }
+        }
+        .EaseOutElastic => {
+            std.f64.exp2(0.0 - 10.0 * t) * std.f64.sin((10.0 * t - 0.75) * ELASTIC_C4) + 1.0
+        }
+        .EaseOutBounce => bounce_out(t)
+    }
+}
+
+fn bounce_out(t: f64) -> f64 {
+    let n1: f64 = 7.5625
+    let d1: f64 = 2.75
+    if t < 1.0 / d1 {
+        n1 * t * t
+    } else if t < 2.0 / d1 {
+        let u = t - 1.5 / d1
+        n1 * u * u + 0.75
+    } else if t < 2.5 / d1 {
+        let u = t - 2.25 / d1
+        n1 * u * u + 0.9375
+    } else {
+        let u = t - 2.625 / d1
+        n1 * u * u + 0.984375
+    }
+}
+
+// --- cubic bezier -----------------------------------------------------------
+
+// Cubic bezier with P0 = 0 and P3 = 1: B(s) = ((a*s + b)*s + c)*s.
+fn bez(a: f64, b: f64, c: f64, s: f64) -> f64 {
+    ((a * s + b) * s + c) * s
+}
+
+fn bez_slope(a: f64, b: f64, c: f64, s: f64) -> f64 {
+    (3.0 * a * s + 2.0 * b) * s + c
+}
+
+// Solve B(s) = x for s in 0..1 with Newton-Raphson, falling back to bisection.
+// B is monotonic non-decreasing on 0..1 when the two control x values are in 0..1.
+fn solve_curve(x: f64, a: f64, b: f64, c: f64) -> f64 {
+    let s = x
+    let i: u64 = 0
+    while i < 8 {
+        let f = bez(a, b, c, s) - x
+        if std.f64.abs(f) < 1e-11 { return s }
+        let d = bez_slope(a, b, c, s)
+        if std.f64.abs(d) < 1e-9 { break }
+        s = s - f / d
+        if s < 0.0 || s > 1.0 { break }
+        i += 1
+    }
+    let lo = 0.0
+    let hi = 1.0
+    let j: u64 = 0
+    while j < 64 {
+        let mid = 0.5 * (lo + hi)
+        let fx = bez(a, b, c, mid)
+        if std.f64.abs(fx - x) < 1e-13 { return mid }
+        if fx < x { lo = mid } else { hi = mid }
+        j += 1
+    }
+    0.5 * (lo + hi)
+}
+
+// CSS-style cubic-bezier timing function: curve through (0,0), control points
+// (x1,y1) and (x2,y2), end (1,1). Input t is clamped to 0..1 and the curve is
+// solved for x = t; the returned y is not clamped (y control points may
+// overshoot). x1/x2 outside 0..1 are clamped into 0..1 so the solve stays
+// well-defined.
+pub fn cubic_bezier(t: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    if !(t > 0.0) { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    // NaN control points degenerate to a linear ramp.
+    if std.f64.is_nan(x1) || std.f64.is_nan(y1) || std.f64.is_nan(x2) || std.f64.is_nan(y2) {
+        return t
+    }
+    let cx1 = clamp01(x1)
+    let cx2 = clamp01(x2)
+    // Keep y control points finite so +-inf / absurd values cannot produce NaN:
+    // overshoot is preserved, just bounded to a sane range (+-1000).
+    let fy1 = if y1 > 1000.0 { 1000.0 } else if y1 < 0.0 - 1000.0 { 0.0 - 1000.0 } else { y1 }
+    let fy2 = if y2 > 1000.0 { 1000.0 } else if y2 < 0.0 - 1000.0 { 0.0 - 1000.0 } else { y2 }
+    let ax = 1.0 - 3.0 * cx2 + 3.0 * cx1
+    let bx = 3.0 * cx2 - 6.0 * cx1
+    let ccx = 3.0 * cx1
+    let s = solve_curve(t, ax, bx, ccx)
+    let ay = 1.0 - 3.0 * fy2 + 3.0 * fy1
+    let by = 3.0 * fy2 - 6.0 * fy1
+    let ccy = 3.0 * fy1
+    let out = bez(ay, by, ccy, s)
+    if out > 1000.0 { 1000.0 } else if out < 0.0 - 1000.0 { 0.0 - 1000.0 } else { out }
+}
+
+// --- names ------------------------------------------------------------------
+
+pub fn easing_name(e: Easing) -> str {
+    match e {
+        .Linear => "linear"
+        .EaseIn => "ease_in"
+        .EaseOut => "ease_out"
+        .EaseInOut => "ease_in_out"
+        .Smooth => "smooth"
+        .Hold => "hold"
+        .EaseInQuad => "ease_in_quad"
+        .EaseOutQuad => "ease_out_quad"
+        .EaseInOutQuad => "ease_in_out_quad"
+        .EaseInCubic => "ease_in_cubic"
+        .EaseOutCubic => "ease_out_cubic"
+        .EaseInOutCubic => "ease_in_out_cubic"
+        .EaseInQuart => "ease_in_quart"
+        .EaseOutQuart => "ease_out_quart"
+        .EaseInOutQuart => "ease_in_out_quart"
+        .EaseInExpo => "ease_in_expo"
+        .EaseOutExpo => "ease_out_expo"
+        .EaseInOutExpo => "ease_in_out_expo"
+        .EaseInBack => "ease_in_back"
+        .EaseOutBack => "ease_out_back"
+        .EaseInOutBack => "ease_in_out_back"
+        .EaseOutElastic => "ease_out_elastic"
+        .EaseOutBounce => "ease_out_bounce"
+    }
+}
+
+// Parses the names easing_name emits (leading/trailing whitespace ignored).
+pub fn easing_from_name(name: str) -> Option<Easing> {
+    let s = name.trim()
+    if s == "linear" { .Some(.Linear) }
+    else if s == "ease_in" { .Some(.EaseIn) }
+    else if s == "ease_out" { .Some(.EaseOut) }
+    else if s == "ease_in_out" { .Some(.EaseInOut) }
+    else if s == "smooth" { .Some(.Smooth) }
+    else if s == "hold" { .Some(.Hold) }
+    else if s == "ease_in_quad" { .Some(.EaseInQuad) }
+    else if s == "ease_out_quad" { .Some(.EaseOutQuad) }
+    else if s == "ease_in_out_quad" { .Some(.EaseInOutQuad) }
+    else if s == "ease_in_cubic" { .Some(.EaseInCubic) }
+    else if s == "ease_out_cubic" { .Some(.EaseOutCubic) }
+    else if s == "ease_in_out_cubic" { .Some(.EaseInOutCubic) }
+    else if s == "ease_in_quart" { .Some(.EaseInQuart) }
+    else if s == "ease_out_quart" { .Some(.EaseOutQuart) }
+    else if s == "ease_in_out_quart" { .Some(.EaseInOutQuart) }
+    else if s == "ease_in_expo" { .Some(.EaseInExpo) }
+    else if s == "ease_out_expo" { .Some(.EaseOutExpo) }
+    else if s == "ease_in_out_expo" { .Some(.EaseInOutExpo) }
+    else if s == "ease_in_back" { .Some(.EaseInBack) }
+    else if s == "ease_out_back" { .Some(.EaseOutBack) }
+    else if s == "ease_in_out_back" { .Some(.EaseInOutBack) }
+    else if s == "ease_out_elastic" { .Some(.EaseOutElastic) }
+    else if s == "ease_out_bounce" { .Some(.EaseOutBounce) }
+    else { .None }
+}

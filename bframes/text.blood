@@ -1,0 +1,649 @@
+namespace bframes.text
+
+// SDF typography: loads .bfont atlases baked by bframes.fontbake (see
+// docs/bfont.md) and rasterises text through an affine transform: for each
+// glyph, the canvas-space bounding box of the glyph is iterated and every pixel
+// centre is mapped back through inverse(t) into the glyph's SDF grid, bilinearly
+// sampled, and converted to coverage over a ~0.75 canvas-pixel AA band before
+// blending through bframes.canvas.blend. This gives crisp anti-aliased glyphs
+// at any size, and naturally supports rotation, scale, shear and clipping.
+//
+// PUBLIC API
+//   pub struct Glyph  (cp, advance, ink_x0, ink_y0, ink_x1, ink_y1, sdf_x0, sdf_top, gw, gh, data_off)
+//   pub struct Font   (name, ascent, descent, line_gap, ref_px, clamp, fallback_cp, raw, glyphs)
+//   pub fn load(path: str) -> Font needs { std.sys.Fs } fails { std.sys.IoError }
+//   pub fn line_height(f: Font, size: f64) -> f64
+//   pub fn measure(f: Font, s: str, size: f64, tracking: f64) -> f64
+//   pub fn draw(mut c: bframes.canvas.Canvas, f: Font, s: str, size: f64,
+//               col: bframes.color.Color, align: bframes.geom.Align, tracking: f64,
+//               t: bframes.geom.Transform)
+//   extras:
+//   pub fn parse_bytes(move data: Vec<u8>, path_hint: str) -> Font fails { std.sys.IoError }
+//   pub fn coverage_at(d_em: f64, band_em: f64) -> f64
+//
+// Behaviour notes:
+//  - Metrics are in em units; `size` is in local units (local px before `t`).
+//  - Line 0's baseline sits at local y = 0; line k's baseline is k * line_height.
+//    Lines are split on '\n'. '\r', '\t' and other control characters (< 32) are
+//    skipped without advancing the pen.
+//  - Unknown codepoints render as the font's fallback glyph (normally '?') when
+//    the atlas has one, else are skipped without advancing the pen.
+//  - Non-positive / non-finite `size` means zero size (nothing drawn, measure 0,
+//    line_height 0). Non-finite `tracking` is treated as 0.
+//  - A transform with zero/degenerate/NaN scale draws nothing.
+
+@derive(Copy)
+pub struct Glyph {
+    pub cp: u64
+    pub advance: f64
+    pub ink_x0: f64
+    pub ink_y0: f64
+    pub ink_x1: f64
+    pub ink_y1: f64
+    pub sdf_x0: f64
+    pub sdf_top: f64
+    pub gw: u64
+    pub gh: u64
+    pub data_off: u64
+}
+
+pub struct Font {
+    pub name: str
+    pub ascent: f64
+    pub descent: f64
+    pub line_gap: f64
+    pub ref_px: f64
+    pub clamp: f64
+    pub fallback_cp: u64
+    pub raw: Vec<u8>
+    pub glyphs: Vec<Glyph>
+}
+
+const FIXED: f64 = 1000000.0
+const HEADER_SIZE: u64 = 64
+const RECORD_SIZE: u64 = 48
+const MAX_GLYPH_PX: u64 = 4096
+
+priv fn bad(path: str) -> std.sys.IoError {
+    std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path.clone() }
+}
+
+// --- binary readers --------------------------------------------------------
+
+priv fn ru8(d: [u8], o: u64) -> u64 {
+    if o < d.len() { d[o].to_u64() } else { 0 }
+}
+
+priv fn ru32(d: [u8], o: u64) -> u64 {
+    let b0 = ru8(d, o)
+    let b1 = ru8(d, o + 1)
+    let b2 = ru8(d, o + 2)
+    let b3 = ru8(d, o + 3)
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn ri32(d: [u8], o: u64) -> i64 {
+    let u = ru32(d, o)
+    if u >= 2147483648 { u.to_i64() - 4294967296 } else { u.to_i64() }
+}
+
+priv fn fx(d: [u8], o: u64) -> f64 {
+    ri32(d, o).to_f64() / FIXED
+}
+
+priv fn bytes_to_str(raw: [u8], from: u64, to: u64) -> Option<str> {
+    if from >= to || to > raw.len() { return .None }
+    let b = std.bytes.Bytes.with_capacity(to - from)
+    let i: u64 = from
+    while i < to {
+        b.push_byte(raw[i])
+        i += 1
+    }
+    let s = try { b.into_str()? } catch { std.Malformed { .. } => "" }
+    if s.len() == 0 { .None } else { .Some(s) }
+}
+
+priv fn basename(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0
+    let s0 = start
+    let i: u64 = 0
+    while i < n {
+        if path.byte(i) == '/' { s0 = i + 1 }
+        i += 1
+    }
+    if s0 >= n { return path.clone() }
+    let b = std.bytes.Bytes.with_capacity(n - s0)
+    let k: u64 = s0
+    while k < n {
+        b.push_byte(path.byte(k))
+        k += 1
+    }
+    let sub = try { b.into_str()? } catch { std.Malformed { .. } => "" }
+    if sub.len() == 0 { path.clone() } else { sub }
+}
+
+// --- loading ---------------------------------------------------------------
+
+pub fn parse_bytes(move data: Vec<u8>, path_hint: str) -> Font fails { std.sys.IoError } {
+    let d = data.view_of()
+    let len = d.len()
+    if len < HEADER_SIZE { fail bad(path_hint) }
+    if ru8(d, 0) != 0x42 || ru8(d, 1) != 0x46 || ru8(d, 2) != 0x4F || ru8(d, 3) != 0x4E || ru8(d, 4) != 0x54 || ru8(d, 5) != 0x31 || ru8(d, 6) != 0 || ru8(d, 7) != 0 {
+        fail bad(path_hint)
+    }
+    let version = ru32(d, 8)
+    let header_size = ru32(d, 12)
+    let glyph_count = ru32(d, 16)
+    let ref_px = ru32(d, 20)
+    let clamp_fx = ri32(d, 24)
+    let ascent_fx = ri32(d, 28)
+    let descent_fx = ri32(d, 32)
+    let line_gap_fx = ri32(d, 36)
+    let fallback_cp = ru32(d, 40)
+    let record_size = ru32(d, 44)
+    let data_start = ru32(d, 48)
+    let total_size = ru32(d, 52)
+    let name_off = ru32(d, 56)
+    let name_len = ru32(d, 60)
+
+    if version != 1 || header_size != HEADER_SIZE || record_size != RECORD_SIZE { fail bad(path_hint) }
+    if ref_px < 1 || ref_px > 4096 { fail bad(path_hint) }
+    if clamp_fx <= 0 { fail bad(path_hint) }
+    if glyph_count > 65536 { fail bad(path_hint) }
+    if total_size != len { fail bad(path_hint) }
+    let glyph_bytes = glyph_count * RECORD_SIZE
+    if glyph_bytes > len - HEADER_SIZE { fail bad(path_hint) }
+    if data_start < HEADER_SIZE + glyph_bytes || data_start > len { fail bad(path_hint) }
+    if name_len > len || name_off > len - name_len || name_off < data_start { fail bad(path_hint) }
+
+    let glyphs: Vec<Glyph> = []
+    let prev_cp: i64 = -1
+    let idx: u64 = 0
+    while idx < glyph_count {
+        let base = HEADER_SIZE + idx * RECORD_SIZE
+        let cp = ru32(d, base)
+        if cp.to_i64() <= prev_cp { fail bad(path_hint) }
+        let advance = fx(d, base + 4)
+        let ink_x0 = fx(d, base + 8)
+        let ink_y0 = fx(d, base + 12)
+        let ink_x1 = fx(d, base + 16)
+        let ink_y1 = fx(d, base + 20)
+        let sdf_x0 = fx(d, base + 24)
+        let sdf_top = fx(d, base + 28)
+        let gw = ru32(d, base + 32)
+        let gh = ru32(d, base + 36)
+        let off = ru32(d, base + 40)
+        if gw > MAX_GLYPH_PX || gh > MAX_GLYPH_PX { fail bad(path_hint) }
+        let cells = gw * gh
+        let blob_len = name_off - data_start
+        if off > blob_len || cells > blob_len - off { fail bad(path_hint) }
+        glyphs.push(Glyph {
+            cp: cp,
+            advance: advance,
+            ink_x0: ink_x0,
+            ink_y0: ink_y0,
+            ink_x1: ink_x1,
+            ink_y1: ink_y1,
+            sdf_x0: sdf_x0,
+            sdf_top: sdf_top,
+            gw: gw,
+            gh: gh,
+            data_off: data_start + off,
+        })
+        prev_cp = cp.to_i64()
+        idx += 1
+    }
+
+    let fallback_name = basename(path_hint)
+    let fname = fallback_name
+    if name_len > 0 {
+        match bytes_to_str(d, name_off, name_off + name_len) {
+            .Some(v) => { fname = v }
+            .None => { }
+        }
+    }
+
+    let f = Font {
+        name: fname,
+        ascent: ascent_fx.to_f64() / FIXED,
+        descent: descent_fx.to_f64() / FIXED,
+        line_gap: line_gap_fx.to_f64() / FIXED,
+        ref_px: ref_px.to_f64(),
+        clamp: clamp_fx.to_f64() / FIXED,
+        fallback_cp: fallback_cp,
+        raw: data,
+        glyphs: glyphs,
+    }
+    // Drop a fallback codepoint that the atlas does not actually contain.
+    if f.fallback_cp != 0 {
+        if find_glyph(f, f.fallback_cp) is .None {
+            let g2 = f.glyphs
+            return Font {
+                name: f.name,
+                ascent: f.ascent,
+                descent: f.descent,
+                line_gap: f.line_gap,
+                ref_px: f.ref_px,
+                clamp: f.clamp,
+                fallback_cp: 0,
+                raw: f.raw,
+                glyphs: g2,
+            }
+        }
+    }
+    f
+}
+
+pub fn load(path: str) -> Font needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    parse_bytes(move data, path)?
+}
+
+// --- glyph lookup ----------------------------------------------------------
+
+priv fn find_glyph(f: Font, cp: u64) -> Option<Glyph> {
+    let lo: u64 = 0
+    let hi: u64 = f.glyphs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let g = f.glyphs[mid]
+        if g.cp == cp { return .Some(g) }
+        if g.cp < cp { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn resolve(f: Font, cp: u64) -> Option<Glyph> {
+    if cp < 32 { return .None }
+    if find_glyph(f, cp) is .Some(g) { return .Some(g) }
+    if f.fallback_cp != 0 && f.fallback_cp != cp {
+        if find_glyph(f, f.fallback_cp) is .Some(g2) { return .Some(g2) }
+    }
+    .None
+}
+
+// --- text decoding ---------------------------------------------------------
+
+priv fn decode_at(s: str, at: u64, end: u64) -> (u64, u64) {
+    if at >= end { return (0, 0) }
+    let b0 = s.byte(at).to_u64()
+    if b0 < 0x80 { return (b0, 1) }
+    if b0 >= 0xC2 && b0 <= 0xDF && at + 2 <= end {
+        let b1 = s.byte(at + 1).to_u64()
+        if b1 & 0xC0 == 0x80 { return (((b0 & 0x1F) << 6) | (b1 & 0x3F), 2) }
+    } else if b0 >= 0xE0 && b0 <= 0xEF && at + 3 <= end {
+        let b1 = s.byte(at + 1).to_u64()
+        let b2 = s.byte(at + 2).to_u64()
+        if b1 & 0xC0 == 0x80 && b2 & 0xC0 == 0x80 {
+            return (((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F), 3)
+        }
+    } else if b0 >= 0xF0 && b0 <= 0xF4 && at + 4 <= end {
+        let b1 = s.byte(at + 1).to_u64()
+        let b2 = s.byte(at + 2).to_u64()
+        let b3 = s.byte(at + 3).to_u64()
+        if b1 & 0xC0 == 0x80 && b2 & 0xC0 == 0x80 && b3 & 0xC0 == 0x80 {
+            return (((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F), 4)
+        }
+    }
+    (0xFFFD, 1)
+}
+
+// --- metrics ---------------------------------------------------------------
+
+priv fn eff_size(size: f64) -> f64 {
+    if std.f64.is_finite(size) && size > 0.0 { size } else { 0.0 }
+}
+
+priv fn eff_tracking(tracking: f64) -> f64 {
+    if std.f64.is_finite(tracking) { tracking } else { 0.0 }
+}
+
+pub fn line_height(f: Font, size: f64) -> f64 {
+    let se = eff_size(size)
+    let lh = (f.ascent + f.descent + f.line_gap) * se
+    if lh > 0.0 && std.f64.is_finite(lh) { lh } else { 0.0 }
+}
+
+priv fn line_width(f: Font, s: str, from: u64, to: u64, size: f64, tracking: f64) -> f64 {
+    let w: f64 = 0.0
+    let count: u64 = 0
+    let i: u64 = from
+    while i < to {
+        let dec = decode_at(s, i, to)
+        let cp = dec.0
+        let nb = dec.1
+        if nb == 0 { break }
+        i += nb
+        if cp >= 32 {
+            if resolve(f, cp) is .Some(g) {
+                if count > 0 { w += tracking }
+                w += g.advance * size
+                count += 1
+            }
+        }
+    }
+    w
+}
+
+pub fn measure(f: Font, s: str, size: f64, tracking: f64) -> f64 {
+    let se = eff_size(size)
+    let tr = eff_tracking(tracking)
+    let n = s.len()
+    let maxw: f64 = 0.0
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i == n {
+            let w = line_width(f, s, start, i, se, tr)
+            if w > maxw { maxw = w }
+            break
+        }
+        if s.byte(i) == '\n' {
+            let w = line_width(f, s, start, i, se, tr)
+            if w > maxw { maxw = w }
+            start = i + 1
+        }
+        i += 1
+    }
+    maxw
+}
+
+pub fn coverage_at(d_em: f64, band_em: f64) -> f64 {
+    if !(band_em > 0.0) || !std.f64.is_finite(band_em) {
+        if d_em > 0.0 { return 1.0 }
+        return 0.0
+    }
+    let t = (d_em + band_em * 0.5) / band_em
+    let tc = if !(t > 0.0) { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    tc * tc * (3.0 - 2.0 * tc)
+}
+
+// --- drawing ---------------------------------------------------------------
+
+priv fn clamp_i64(v: f64, lo: i64, hi: i64) -> i64 {
+    if !(v > lo.to_f64()) { lo } else if v >= hi.to_f64() { hi } else { v.to_i64() }
+}
+
+priv fn raw_at(raw: [u8], i: u64) -> f64 {
+    if i < raw.len() { raw[i].to_f64() } else { 128.0 }
+}
+
+priv fn draw_glyph(mut c: bframes.canvas.Canvas, f: Font, g: Glyph, pen_x: f64, base_y: f64, se: f64, col: bframes.color.Color, inv: bframes.geom.Transform, t: bframes.geom.Transform, scale: f64) {
+    if g.gw == 0 || g.gh == 0 { return }
+    let ref = f.ref_px
+    if !(ref > 0.0) || gw_ok(g.gw) == false || gw_ok(g.gh) == false { return }
+    let gwf = g.gw.to_f64()
+    let ghf = g.gh.to_f64()
+    let band_local = 0.75 / scale
+    let band_em = band_local / se
+    let inv_ref = 1.0 / ref
+
+    // Local-space iteration rect: ink bbox (or grid rect if the ink box is
+    // degenerate) padded by the AA band plus one canvas pixel for safety.
+    let ix0 = pen_x + g.ink_x0 * se
+    let ix1 = pen_x + g.ink_x1 * se
+    let iyt = base_y - g.ink_y1 * se
+    let iyb = base_y - g.ink_y0 * se
+    if !(ix1 > ix0) || !(iyb > iyt) {
+        ix0 = pen_x + g.sdf_x0 * se
+        ix1 = ix0 + gwf * inv_ref * se
+        iyt = base_y - g.sdf_top * se
+        iyb = iyt + ghf * inv_ref * se
+    }
+    let m = band_local + 1.0 / scale
+    let lx0 = ix0 - m
+    let lx1 = ix1 + m
+    let ly0 = iyt - m
+    let ly1 = iyb + m
+
+    let c0 = bframes.geom.apply(t, lx0, ly0)
+    let c1 = bframes.geom.apply(t, lx1, ly0)
+    let c2 = bframes.geom.apply(t, lx0, ly1)
+    let c3 = bframes.geom.apply(t, lx1, ly1)
+    let minx = c0.0
+    let maxx = c0.0
+    let miny = c0.1
+    let maxy = c0.1
+    if c1.0 < minx { minx = c1.0 }
+    if c1.0 > maxx { maxx = c1.0 }
+    if c1.1 < miny { miny = c1.1 }
+    if c1.1 > maxy { maxy = c1.1 }
+    if c2.0 < minx { minx = c2.0 }
+    if c2.0 > maxx { maxx = c2.0 }
+    if c2.1 < miny { miny = c2.1 }
+    if c2.1 > maxy { maxy = c2.1 }
+    if c3.0 < minx { minx = c3.0 }
+    if c3.0 > maxx { maxx = c3.0 }
+    if c3.1 < miny { miny = c3.1 }
+    if c3.1 > maxy { maxy = c3.1 }
+
+    let cw = if c.w > 1073741824 { 1073741824 } else { c.w.to_i64() }
+    let ch = if c.h > 1073741824 { 1073741824 } else { c.h.to_i64() }
+    if cw <= 0 || ch <= 0 { return }
+    let px0 = clamp_i64(std.f64.floor(minx) - 1.0, 0, cw)
+    let px1 = clamp_i64(std.f64.ceil(maxx) + 1.0, 0, cw)
+    let py0 = clamp_i64(std.f64.floor(miny) - 1.0, 0, ch)
+    let py1 = clamp_i64(std.f64.ceil(maxy) + 1.0, 0, ch)
+    if px0 >= px1 || py0 >= py1 { return }
+
+    let k = ref / se
+    let ax = inv.a * k
+    let cx_ = inv.c * k
+    let fx_const = inv.e * k - pen_x * k - g.sdf_x0 * ref - 0.5
+    let ay = inv.b * k
+    let cy_ = inv.d * k
+    let fy_const = inv.f * k - base_y * k + g.sdf_top * ref - 0.5
+    let gwmax = gwf - 1.0
+    let ghmax = ghf - 1.0
+    let qscale = f.clamp / 127.0
+    let raw = f.raw.view_of()
+    let gw = g.gw
+    let base_off = g.data_off
+
+    let py = py0
+    while py < py1 {
+        let pyc = py.to_f64() + 0.5
+        let fx = ax * (px0.to_f64() + 0.5) + cx_ * pyc + fx_const
+        let fy = ay * (px0.to_f64() + 0.5) + cy_ * pyc + fy_const
+        let px = px0
+        while px < px1 {
+            if fx >= -1.0 && fx <= gwf && fy >= -1.0 && fy <= ghf {
+                let fxc = if fx < 0.0 { 0.0 } else if fx > gwmax { gwmax } else { fx }
+                let fyc = if fy < 0.0 { 0.0 } else if fy > ghmax { ghmax } else { fy }
+                let x0 = fxc.to_u64()
+                let y0 = fyc.to_u64()
+                let x1 = if x0 + 1 < gw { x0 + 1 } else { x0 }
+                let y1 = if y0 + 1 < g.gh { y0 + 1 } else { y0 }
+                let tx = fxc - x0.to_f64()
+                let ty = fyc - y0.to_f64()
+                let r0 = base_off + y0 * gw
+                let r1 = base_off + y1 * gw
+                let v00 = raw_at(raw, r0 + x0)
+                let v10 = raw_at(raw, r0 + x1)
+                let v01 = raw_at(raw, r1 + x0)
+                let v11 = raw_at(raw, r1 + x1)
+                let v = v00 * (1.0 - tx) * (1.0 - ty) + v10 * tx * (1.0 - ty) + v01 * (1.0 - tx) * ty + v11 * tx * ty
+                let d = (v - 128.0) * qscale
+                let cov = coverage_at(d, band_em)
+                if cov > 0.0 {
+                    bframes.canvas.blend(mut c, px, py, col, cov)
+                }
+            }
+            px += 1
+            fx += ax
+            fy += ay
+        }
+        py += 1
+    }
+}
+
+priv fn gw_ok(v: u64) -> bool {
+    v >= 1 && v <= MAX_GLYPH_PX
+}
+
+pub fn draw(mut c: bframes.canvas.Canvas, f: Font, s: str, size: f64, col: bframes.color.Color, align: bframes.geom.Align, tracking: f64, t: bframes.geom.Transform) {
+    let se = eff_size(size)
+    if se <= 0.0 || s.len() == 0 || c.w == 0 || c.h == 0 { return }
+    if !(col.a > 0.0) { return }
+    let scale = bframes.geom.scale_factor(t)
+    if !(scale > 1e-9) || !std.f64.is_finite(scale) { return }
+    let tr = eff_tracking(tracking)
+    let inv = bframes.geom.inverse(t)
+    let lh = line_height(f, se)
+    let n = s.len()
+    let start: u64 = 0
+    let line_idx: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i == n || s.byte(i) == '\n' {
+            let w = line_width(f, s, start, i, se, tr)
+            let pen_start = if align is .Center { 0.0 - w * 0.5 } else if align is .Right { 0.0 - w } else { 0.0 }
+            let base_y = line_idx.to_f64() * lh
+            let pen = pen_start
+            let j: u64 = start
+            while j < i {
+                let dec = decode_at(s, j, i)
+                let cp = dec.0
+                let nb = dec.1
+                if nb == 0 { break }
+                j += nb
+                if cp >= 32 {
+                    if resolve(f, cp) is .Some(g) {
+                        draw_glyph(mut c, f, g, pen, base_y, se, col, inv, t, scale)
+                        pen += g.advance * se + tr
+                    }
+                }
+            }
+            if i == n { break }
+            start = i + 1
+            line_idx += 1
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+priv fn read_font_or_empty(path: str) -> Option<Font> needs { std.sys.Fs } {
+    try { .Some(bframes.text.load(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+test "text coverage smoothstep" {
+    assert coverage_at(0.0, 0.01) > 0.499 && coverage_at(0.0, 0.01) < 0.501
+    assert coverage_at(10.0, 0.01) == 1.0
+    assert coverage_at(-0.01, 0.01) == 0.0
+    assert coverage_at(-10.0, 0.01) == 0.0
+    let a = coverage_at(-0.002, 0.01)
+    let b = coverage_at(0.002, 0.01)
+    assert a > 0.0 && a < 0.5 && b > 0.5 && b < 1.0 && b > a
+    // degenerate bands are safe
+    assert coverage_at(1.0, 0.0) == 1.0
+    assert coverage_at(-1.0, 0.0) == 0.0
+    assert coverage_at(std.f64.NAN, 0.01) == 0.0
+    assert coverage_at(1.0, std.f64.NAN) == 1.0
+}
+
+test "text load missing and corrupt" {
+    provide { std.sys.SystemFs } {
+        let missing = try { load("assets/fonts/does_not_exist.bfont")?; false } catch { std.sys.IoError { .. } => true }
+        assert missing
+    }
+    // corrupt buffers must fail with IoError, never trap
+    let empty: Vec<u8> = []
+    let bad1 = try { parse_bytes(move empty, "x")?; false } catch { std.sys.IoError { .. } => true }
+    assert bad1
+    let junk: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    let bad2 = try { parse_bytes(move junk, "x")?; false } catch { std.sys.IoError { .. } => true }
+    assert bad2
+}
+
+test "text load baked font and metrics" {
+    provide { std.sys.SystemFs } {
+        let font_opt = read_font_or_empty("assets/fonts/openmono-kinky.bfont")
+            if font_opt is .Some(f) {
+            assert f.name == "openmono-kinky"
+            assert f.ref_px == 48.0
+            assert f.glyphs.len() == 213
+            assert f.ascent > 0.9 && f.ascent < 1.0
+            assert f.descent > 0.2 && f.descent < 0.25
+            assert f.line_gap > 0.05 && f.line_gap < 0.08
+            assert f.fallback_cp == 63
+            let lh = line_height(f, 100.0)
+            let expect = (f.ascent + f.descent + f.line_gap) * 100.0
+            assert lh > expect - 0.001 && lh < expect + 0.001
+            assert line_height(f, 0.0) == 0.0
+            assert line_height(f, -5.0) == 0.0
+            assert line_height(f, std.f64.NAN) == 0.0
+            assert measure(f, "", 32.0, 0.0) == 0.0
+            assert measure(f, "\r\t", 32.0, 0.0) == 0.0
+        } else {
+            assert false
+        }
+    }
+}
+
+test "text measure spacing and multiline" {
+    provide { std.sys.SystemFs } {
+        let font_opt = read_font_or_empty("assets/fonts/anton.bfont")
+        if font_opt is .Some(f) {
+            // proportional font: i narrower than W
+            let wi = measure(f, "i", 100.0, 0.0)
+            let ww = measure(f, "W", 100.0, 0.0)
+            assert ww > wi && wi > 0.0
+            let a2 = measure(f, "AA", 100.0, 0.0)
+            let a1 = measure(f, "A", 100.0, 0.0)
+            assert a2 > a1 * 1.9 && a2 < a1 * 2.1
+            // tracking applies between glyphs only (trailing tracking not counted)
+            let tr = measure(f, "AA", 100.0, 10.0)
+            assert tr > a2 + 9.0 && tr < a2 + 11.0
+            let tr1 = measure(f, "A", 100.0, 10.0)
+            assert tr1 > a1 - 0.001 && tr1 < a1 + 0.001
+            // widest line wins
+            let multi = measure(f, "i\nWWW", 100.0, 0.0)
+            let www = measure(f, "WWW", 100.0, 0.0)
+            assert multi > www - 0.001 && multi < www + 0.001
+            // unknown codepoint falls back to '?'
+            let q = measure(f, "?", 100.0, 0.0)
+            let emoji = measure(f, "😀", 100.0, 0.0)
+            assert emoji > q - 0.001 && emoji < q + 0.001
+            // zero / negative / NaN sizes and tracking are safe
+            assert measure(f, "Hello", 0.0, 0.0) == 0.0
+            assert measure(f, "Hello", -10.0, 0.0) == 0.0
+            assert measure(f, "Hello", std.f64.NAN, 0.0) == 0.0
+            let sane = measure(f, "Hello", 20.0, 1.0)
+            let nan_tr = measure(f, "Hello", 20.0, std.f64.NAN)
+            assert nan_tr < sane && nan_tr >= 0.0
+        } else {
+            assert false
+        }
+    }
+}
+
+test "text draw robust on degenerate input" {
+    let empty_font: Font = Font {
+        name: "",
+        ascent: 0.8,
+        descent: 0.2,
+        line_gap: 0.0,
+        ref_px: 48.0,
+        clamp: 0.25,
+        fallback_cp: 0,
+        raw: [],
+        glyphs: [],
+    }
+    let c = bframes.canvas.new(64, 64)
+    let col = bframes.color.rgb(255, 255, 255)
+    let id = bframes.geom.identity()
+    // no glyphs, empty string, zero size, NaN size, zero transform: none trap
+    bframes.text.draw(mut c, empty_font, "hello", 24.0, col, .Left, 0.0, id)
+    bframes.text.draw(mut c, empty_font, "", 24.0, col, .Center, 0.0, id)
+    let zero = bframes.geom.scale(0.0, 0.0)
+    bframes.text.draw(mut c, empty_font, "hi", 24.0, col, .Right, 0.0, zero)
+    let rot = bframes.geom.then(bframes.geom.rotate(33.0), bframes.geom.scale(1.5, 0.7))
+    bframes.text.draw(mut c, empty_font, "hi\nthere", 12.0, col, .Center, 1.0, rot)
+    let zero_canvas = bframes.canvas.new(0, 0)
+    bframes.text.draw(mut zero_canvas, empty_font, "hi", 12.0, col, .Left, 0.0, id)
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "launch"
+    version: "0.1.0"
+    entry: "launch.main"
+    deps: [Dep { name: "bframes", source: .Path { path: "../.." } }]
+}

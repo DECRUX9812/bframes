@@ -1,0 +1,85 @@
+namespace bframes.color
+
+// An RGBA color. Channels are 0..1, straight (non-premultiplied) alpha.
+@derive(Copy)
+pub struct Color {
+    pub r: f64
+    pub g: f64
+    pub b: f64
+    pub a: f64
+}
+
+pub fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { r: r.to_f64() / 255.0, g: g.to_f64() / 255.0, b: b.to_f64() / 255.0, a: 1.0 }
+}
+
+pub fn rgba(r: u8, g: u8, b: u8, a: f64) -> Color {
+    Color { r: r.to_f64() / 255.0, g: g.to_f64() / 255.0, b: b.to_f64() / 255.0, a: a }
+}
+
+pub fn from_f64(r: f64, g: f64, b: f64, a: f64) -> Color {
+    Color { r: r, g: g, b: b, a: a }
+}
+
+pub fn black() -> Color { Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } }
+
+pub fn white() -> Color { Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } }
+
+fn nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' }
+    else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+    else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+    else { 0 }
+}
+
+fn byte_at(s: str, i: u64, dflt: u8) -> u8 {
+    if i < s.len() { s.byte(i) } else { dflt }
+}
+
+fn hex_byte(s: str, i: u64, dflt: u8) -> u8 {
+    nibble(byte_at(s, i, '0')) * 16 + nibble(byte_at(s, i + 1, '0'))
+}
+
+// Parse "#rrggbb", "#rrggbbaa" or the same without '#'. Falls back to white.
+pub fn hex(s: str) -> Color {
+    let start: u64 = if s.len() > 0 && s.byte(0) == '#' { 1 } else { 0 }
+    if s.len() < start + 6 { return white() }
+    let r = hex_byte(s, start, 255)
+    let g = hex_byte(s, start + 2, 255)
+    let b = hex_byte(s, start + 4, 255)
+    let a = if s.len() >= start + 8 { hex_byte(s, start + 6, 255).to_f64() / 255.0 } else { 1.0 }
+    Color { r: r.to_f64() / 255.0, g: g.to_f64() / 255.0, b: b.to_f64() / 255.0, a: a }
+}
+
+fn clamp01(x: f64) -> f64 {
+    // NaN is treated as 0 (the !(x > 0.0) guard is false for NaN too).
+    if !(x > 0.0) { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+pub fn with_alpha(c: Color, a: f64) -> Color {
+    Color { r: c.r, g: c.g, b: c.b, a: clamp01(a) }
+}
+
+// Straight linear interpolation of all four channels.
+pub fn mix(a: Color, b: Color, t: f64) -> Color {
+    let k = clamp01(t)
+    Color { r: a.r + (b.r - a.r) * k, g: a.g + (b.g - a.g) * k, b: a.b + (b.b - a.b) * k, a: a.a + (b.a - a.a) * k }
+}
+
+test "rgb and hex" {
+    let c = rgb(255, 128, 0)
+    assert c.a == 1.0
+    assert hex("#ff8000").r == c.r
+    assert hex("#ff8000").g == c.g
+    assert hex("#00000000").a == 0.0
+    assert hex("#abcdef").b == hex("abcdef").b
+}
+
+test "color mix" {
+    let a = rgb(0, 0, 0)
+    let b = rgb(255, 255, 255)
+    let m = mix(a, b, 0.5)
+    assert m.r > 0.49 && m.r < 0.51
+    assert mix(a, b, 2.0).r == 1.0
+    assert mix(a, b, 0.0 - 1.0).r == 0.0
+}

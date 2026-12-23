@@ -1,0 +1,390 @@
+namespace bframes.anim
+
+// ============================================================================
+// PUBLIC API
+// ============================================================================
+//   @derive(Copy) pub struct Frame { pub index: u64, pub fps: u64, pub total: u64 }
+//   pub fn Frame.seconds(f: Frame) -> f64
+//   pub fn Frame.norm(f: Frame) -> f64
+//   @derive(Copy) pub struct Key { pub at: f64, pub value: f64, pub ease: bframes.easing.Easing }
+//   pub fn key(at: f64, value: f64, e: bframes.easing.Easing) -> Key
+//   pub struct Track { pub keys: Vec<Key> }
+//   pub fn track(keys: Vec<Key>) -> Track
+//   pub fn Track.value(tr: Track, t: f64) -> f64
+//   pub fn Track.active(tr: Track, t: f64) -> bool
+//   @derive(Copy) pub struct ColorKey { pub at: f64, pub value: bframes.color.Color,
+//                                       pub ease: bframes.easing.Easing }
+//   pub fn color_key(at: f64, value: bframes.color.Color, e: bframes.easing.Easing) -> ColorKey
+//   pub struct ColorTrack { pub keys: Vec<ColorKey> }
+//   pub fn color_track(keys: Vec<ColorKey>) -> ColorTrack
+//   pub fn ColorTrack.value(tr: ColorTrack, t: f64) -> bframes.color.Color
+//   pub fn lerp(a: f64, b: f64, t: f64) -> f64
+//   pub fn tween(t: f64, t0: f64, t1: f64, v0: f64, v1: f64, e: bframes.easing.Easing) -> f64
+//   pub fn pulse(t: f64, t0: f64, t1: f64, fade_in: f64, fade_out: f64) -> f64
+//   pub fn stagger(i: u64, t: f64, start: f64, step: f64, dur: f64, e: bframes.easing.Easing) -> f64
+//
+// Extra public helpers (additive, not in the stub):
+//   pub fn ColorTrack.active(tr: ColorTrack, t: f64) -> bool
+//   pub fn Track.start(tr: Track) -> f64        // time of earliest key, 0.0 if empty
+//   pub fn Track.end(tr: Track) -> f64          // time of latest key, 0.0 if empty
+//   pub fn Track.duration(tr: Track) -> f64     // end - start, 0.0 if empty
+//   pub fn ColorTrack.start(tr: ColorTrack) -> f64
+//   pub fn ColorTrack.end(tr: ColorTrack) -> f64
+//   pub fn ColorTrack.duration(tr: ColorTrack) -> f64
+//   pub fn Frame.is_last(f: Frame) -> bool
+//
+// Notes:
+//  - track() / color_track() sort keys by `at` ascending (stable insertion
+//    sort) and collapse duplicate `at` times: the later-provided key wins.
+//  - Track.value / ColorTrack.value are allocation-free O(n) scans that also
+//    give sensible results if a Track was built by hand with unsorted keys.
+//  - value(): 0 keys -> 0.0 (black for ColorTrack); before the first key ->
+//    first key's value; after the last key -> last key's value; between two
+//    keys -> lerp(prev.value, cur.value, ease(cur.ease, u)) where cur.ease is
+//    the easing that the value ARRIVES at `cur` with.
+//  - Frame.seconds guards fps == 0 (returns 0.0 instead of inf).
+// ============================================================================
+
+@derive(Copy)
+pub struct Frame {
+    pub index: u64
+    pub fps: u64
+    pub total: u64
+}
+
+pub fn Frame.seconds(f: Frame) -> f64 {
+    if f.fps == 0 { 0.0 } else { f.index.to_f64() / f.fps.to_f64() }
+}
+
+// Index progress in 0..1; the last frame is 1.0.
+pub fn Frame.norm(f: Frame) -> f64 {
+    if f.total <= 1 { 0.0 } else { f.index.to_f64() / (f.total - 1).to_f64() }
+}
+
+// True when this frame is the final frame of the sequence.
+pub fn Frame.is_last(f: Frame) -> bool {
+    f.total > 0 && f.index >= f.total - 1
+}
+
+// A keyframe. `ease` describes how the value ARRIVES at this key from the previous key.
+@derive(Copy)
+pub struct Key {
+    pub at: f64
+    pub value: f64
+    pub ease: bframes.easing.Easing
+}
+
+pub fn key(at: f64, value: f64, e: bframes.easing.Easing) -> Key {
+    Key { at: at, value: value, ease: e }
+}
+
+pub struct Track {
+    pub keys: Vec<Key>
+}
+
+// Sorts keys by `at` ascending and drops earlier duplicates of the same `at`
+// (the later-provided key wins). Allocation: one Vec copy of the input.
+pub fn track(keys: Vec<Key>) -> Track {
+    let out = keys.clone()
+    let n = out.len()
+    let i: u64 = 1
+    while i < n {
+        let ca: f64 = out[i].at
+        let j: u64 = i
+        while j > 0 && out[j - 1].at > ca {
+            out.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+    let dedup: Vec<Key> = Vec.with_capacity<Key>(n)
+    let k: u64 = 0
+    while k < n {
+        let keep = !std.f64.is_nan(out[k].at) && (k + 1 >= n || out[k + 1].at != out[k].at)
+        if keep { dedup.push(out[k]) }
+        k += 1
+    }
+    Track { keys: dedup }
+}
+
+// Scalar value at time t (seconds unless your keys are in other units).
+// Before the first key: first key's value. After the last: last key's value.
+// Between prev and cur: lerp(prev.value, cur.value, ease(cur.ease, u)).
+pub fn Track.value(tr: Track, t: f64) -> f64 {
+    let ks: [Key] = tr.keys.view_of()
+    let n = ks.len()
+    if n == 0 { return 0.0 }
+    let has_prev = false
+    let has_cur = false
+    let pa = 0.0
+    let pv = 0.0
+    let ca = 0.0
+    let cv = 0.0
+    let ce = bframes.easing.Easing.Linear
+    let i: u64 = 0
+    while i < n {
+        let ka = ks[i].at
+        // Hand-built tracks can contain hostile keys: skip non-finite time.
+        // (A finite key with a NaN value still propagates NaN, by contract.)
+        if std.f64.is_finite(ka) {
+            if ka <= t {
+                // latest key at or before t (a later duplicate of the same time wins)
+                if !has_prev || ka >= pa {
+                    has_prev = true
+                    pa = ka
+                    pv = ks[i].value
+                }
+            } else {
+                // earliest key after t (a later duplicate of the same time wins)
+                if !has_cur || ka <= ca {
+                    has_cur = true
+                    ca = ka
+                    cv = ks[i].value
+                    ce = ks[i].ease
+                }
+            }
+        }
+        i += 1
+    }
+    if !has_prev { return cv }
+    if !has_cur { return pv }
+    if ca <= pa { return pv }
+    let u = (t - pa) / (ca - pa)
+    pv + (cv - pv) * bframes.easing.ease(ce, u)
+}
+
+// True when t is between the first and last key (inclusive).
+pub fn Track.active(tr: Track, t: f64) -> bool {
+    let ks: [Key] = tr.keys.view_of()
+    let n = ks.len()
+    if n == 0 { return false }
+    let lo = ks[0].at
+    let hi = ks[0].at
+    let i: u64 = 1
+    while i < n {
+        let a = ks[i].at
+        if a < lo { lo = a }
+        if a > hi { hi = a }
+        i += 1
+    }
+    t >= lo && t <= hi
+}
+
+pub fn Track.start(tr: Track) -> f64 {
+    let ks: [Key] = tr.keys.view_of()
+    let n = ks.len()
+    if n == 0 { return 0.0 }
+    let lo = ks[0].at
+    let i: u64 = 1
+    while i < n {
+        if ks[i].at < lo { lo = ks[i].at }
+        i += 1
+    }
+    lo
+}
+
+pub fn Track.end(tr: Track) -> f64 {
+    let ks: [Key] = tr.keys.view_of()
+    let n = ks.len()
+    if n == 0 { return 0.0 }
+    let hi = ks[0].at
+    let i: u64 = 1
+    while i < n {
+        if ks[i].at > hi { hi = ks[i].at }
+        i += 1
+    }
+    hi
+}
+
+pub fn Track.duration(tr: Track) -> f64 {
+    Track.end(tr) - Track.start(tr)
+}
+
+@derive(Copy)
+pub struct ColorKey {
+    pub at: f64
+    pub value: bframes.color.Color
+    pub ease: bframes.easing.Easing
+}
+
+pub fn color_key(at: f64, value: bframes.color.Color, e: bframes.easing.Easing) -> ColorKey {
+    ColorKey { at: at, value: value, ease: e }
+}
+
+pub struct ColorTrack {
+    pub keys: Vec<ColorKey>
+}
+
+// Sorts keys by `at` ascending and drops earlier duplicates of the same `at`
+// (the later-provided key wins).
+pub fn color_track(keys: Vec<ColorKey>) -> ColorTrack {
+    let out = keys.clone()
+    let n = out.len()
+    let i: u64 = 1
+    while i < n {
+        let ca: f64 = out[i].at
+        let j: u64 = i
+        while j > 0 && out[j - 1].at > ca {
+            out.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+    let dedup: Vec<ColorKey> = Vec.with_capacity<ColorKey>(n)
+    let k: u64 = 0
+    while k < n {
+        let keep = !std.f64.is_nan(out[k].at) && (k + 1 >= n || out[k + 1].at != out[k].at)
+        if keep { dedup.push(out[k]) }
+        k += 1
+    }
+    ColorTrack { keys: dedup }
+}
+
+// Color at time t. Empty track -> black. Before first -> first color. After
+// last -> last color. Between prev and cur -> color.mix(prev, cur, ease(cur.ease, u)).
+pub fn ColorTrack.value(tr: ColorTrack, t: f64) -> bframes.color.Color {
+    let ks: [ColorKey] = tr.keys.view_of()
+    let n = ks.len()
+    if n == 0 { return bframes.color.black() }
+    let has_prev = false
+    let has_cur = false
+    let pa = 0.0
+    let pr = 0.0
+    let pg = 0.0
+    let pb = 0.0
+    let pal = 0.0
+    let ca = 0.0
+    let cr = 0.0
+    let cg = 0.0
+    let cb = 0.0
+    let cal = 0.0
+    let ce = bframes.easing.Easing.Linear
+    let i: u64 = 0
+    while i < n {
+        let ka = ks[i].at
+        if ka <= t {
+            if !has_prev || ka >= pa {
+                has_prev = true
+                pa = ka
+                pr = ks[i].value.r
+                pg = ks[i].value.g
+                pb = ks[i].value.b
+                pal = ks[i].value.a
+            }
+        } else {
+            if !has_cur || ka <= ca {
+                has_cur = true
+                ca = ka
+                cr = ks[i].value.r
+                cg = ks[i].value.g
+                cb = ks[i].value.b
+                cal = ks[i].value.a
+                ce = ks[i].ease
+            }
+        }
+        i += 1
+    }
+    if !has_prev { return bframes.color.from_f64(cr, cg, cb, cal) }
+    if !has_cur { return bframes.color.from_f64(pr, pg, pb, pal) }
+    if ca <= pa { return bframes.color.from_f64(pr, pg, pb, pal) }
+    let u = (t - pa) / (ca - pa)
+    let k = bframes.easing.ease(ce, u)
+    bframes.color.mix(bframes.color.from_f64(pr, pg, pb, pal), bframes.color.from_f64(cr, cg, cb, cal), k)
+}
+
+// True when t is between the first and last key (inclusive).
+pub fn ColorTrack.active(tr: ColorTrack, t: f64) -> bool {
+    let ks: [ColorKey] = tr.keys.view_of()
+    let n = ks.len()
+    if n == 0 { return false }
+    let lo = ks[0].at
+    let hi = ks[0].at
+    let i: u64 = 1
+    while i < n {
+        let a = ks[i].at
+        if a < lo { lo = a }
+        if a > hi { hi = a }
+        i += 1
+    }
+    t >= lo && t <= hi
+}
+
+pub fn ColorTrack.start(tr: ColorTrack) -> f64 {
+    let ks: [ColorKey] = tr.keys.view_of()
+    let n = ks.len()
+    if n == 0 { return 0.0 }
+    let lo = ks[0].at
+    let i: u64 = 1
+    while i < n {
+        if ks[i].at < lo { lo = ks[i].at }
+        i += 1
+    }
+    lo
+}
+
+pub fn ColorTrack.end(tr: ColorTrack) -> f64 {
+    let ks: [ColorKey] = tr.keys.view_of()
+    let n = ks.len()
+    if n == 0 { return 0.0 }
+    let hi = ks[0].at
+    let i: u64 = 1
+    while i < n {
+        if ks[i].at > hi { hi = ks[i].at }
+        i += 1
+    }
+    hi
+}
+
+pub fn ColorTrack.duration(tr: ColorTrack) -> f64 {
+    ColorTrack.end(tr) - ColorTrack.start(tr)
+}
+
+pub fn lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+// Clamped tween: 0 before t0, 1 after t1, eased in between; maps to v0..v1.
+// If t1 <= t0 the tween is a hard step at t >= t1. Exactly v0 at t <= t0 and
+// exactly v1 at t >= t1.
+pub fn tween(t: f64, t0: f64, t1: f64, v0: f64, v1: f64, e: bframes.easing.Easing) -> f64 {
+    let u = if t1 <= t0 {
+        if t >= t1 { 1.0 } else { 0.0 }
+    } else {
+        bframes.easing.clamp01((t - t0) / (t1 - t0))
+    }
+    if u <= 0.0 { return v0 }
+    if u >= 1.0 { return v1 }
+    v0 + (v1 - v0) * bframes.easing.ease(e, u)
+}
+
+// Envelope: 0 before t0, rises to 1 over `fade_in`, holds, falls to 0 reaching t1 over `fade_out`.
+// Exactly 0.0 at t <= t0 and at t >= t1 (and for an empty/reversed window).
+// Fade durations are clamped to the window; if they overlap (fade_in + fade_out > t1 - t0)
+// both are scaled down proportionally so the envelope still peaks at 1 in the middle.
+pub fn pulse(t: f64, t0: f64, t1: f64, fade_in: f64, fade_out: f64) -> f64 {
+    let w = t1 - t0
+    if !(w > 0.0) { return 0.0 }
+    if !(t > t0) || !(t < t1) { return 0.0 }
+    let fi = if !(fade_in > 0.0) { 0.0 } else if fade_in > w { w } else { fade_in }
+    let fo = if !(fade_out > 0.0) { 0.0 } else if fade_out > w { w } else { fade_out }
+    let sum = fi + fo
+    if sum > w {
+        let k = w / sum
+        fi = fi * k
+        fo = fo * k
+    }
+    let dt = t - t0
+    let rise = if fi <= 0.0 { 1.0 } else if dt < fi { dt / fi } else { 1.0 }
+    let rem = t1 - t
+    let fall = if fo <= 0.0 { 1.0 } else if rem < fo { rem / fo } else { 1.0 }
+    let v = rise * fall
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+// Eased 0..1 progress for staggered item i: starts at start + i*step, lasts dur.
+// dur <= 0 is a hard step at t >= start + i*step.
+pub fn stagger(i: u64, t: f64, start: f64, step: f64, dur: f64, e: bframes.easing.Easing) -> f64 {
+    let s = start + i.to_f64() * step
+    if dur <= 0.0 {
+        return if t >= s { 1.0 } else { 0.0 }
+    }
+    bframes.easing.ease(e, bframes.easing.clamp01((t - s) / dur))
+}

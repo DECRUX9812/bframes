@@ -1,0 +1,1399 @@
+namespace launch
+
+// ============================================================================
+// bframes — launch film (46.0 s, 1920x1080, 30 fps, 1380 frames)
+//
+// A 46 s title sequence written as a bframes program: Frame -> scene.Node tree.
+// Four acts on a 0.92 s heartbeat grid (50 beats):
+//   I   THE DROP     0.00 -  9.20 s   a bead of blood grows out of the dark
+//   II  THE LANGUAGE 9.20 - 21.16 s   NO EDITOR. / NO TIMELINE. / ... JUST BLOOD.
+//   III THE PROOF   21.16 - 31.28 s   fframes, but in Blood. -> RENDERED BY BLOOD.
+//   IV  THE HAND    31.28 - 46.00 s   It's written in Blood. -> end card -> tagline
+//
+// Everything is pure Blood (bframes.* + std only). This same file is streamed
+// as the background texture of Act III, so it is kept readable on purpose.
+// ============================================================================
+
+// --- partner block (patch these to update the dual-launch end card) ---------
+const PARTNER_NAME: str = "Bob"
+const PARTNER_LINE: str = "Bob, rebuilt in Blood."
+const PARTNER_SUB: str = "a 1.16 MB 3D modeller + path tracer, ported end to end."
+const PARTNER_URL: str = ""
+const SELF_URL: str = ""
+
+// --- film constants ----------------------------------------------------------
+const W: f64 = 1920.0
+const H: f64 = 1080.0
+const BEAT: f64 = 0.92
+const FPS: f64 = 30.0
+
+// font atlas indices (order of font_paths in main)
+const F_ANTON: u64 = 0
+const F_BRAND: u64 = 1
+const F_COND: u64 = 2
+const F_MONO: u64 = 3
+const F_ITAL: u64 = 4
+
+// ============================================================================
+// palette (bframes.color.hex values from the brief) + alpha shorthands
+// ============================================================================
+
+fn col_void(a: f64) -> bframes.color.Color { bframes.color.rgba(6, 3, 8, a) }
+fn col_coal(a: f64) -> bframes.color.Color { bframes.color.rgba(15, 10, 18, a) }
+fn col_oxblood(a: f64) -> bframes.color.Color { bframes.color.rgba(74, 10, 18, a) }
+fn col_blood(a: f64) -> bframes.color.Color { bframes.color.rgba(163, 15, 28, a) }
+fn col_arterial(a: f64) -> bframes.color.Color { bframes.color.rgba(255, 42, 60, a) }
+fn col_ember(a: f64) -> bframes.color.Color { bframes.color.rgba(255, 107, 74, a) }
+fn col_bone(a: f64) -> bframes.color.Color { bframes.color.rgba(239, 230, 216, a) }
+fn col_mist(a: f64) -> bframes.color.Color { bframes.color.rgba(138, 135, 148, a) }
+fn col_ash(a: f64) -> bframes.color.Color { bframes.color.rgba(74, 69, 82, a) }
+fn col_frost(a: f64) -> bframes.color.Color { bframes.color.rgba(207, 227, 255, a) }
+fn col_wire(a: f64) -> bframes.color.Color { bframes.color.rgba(42, 32, 41, a) }
+fn col_black(a: f64) -> bframes.color.Color { bframes.color.rgba(0, 0, 0, a) }
+
+// ============================================================================
+// small math / easing shortcuts
+// ============================================================================
+
+fn sat(x: f64) -> f64 {
+    if !(x > 0.0) { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+fn frac(x: f64) -> f64 {
+    x - std.f64.floor(x)
+}
+
+fn mixf(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+// eased 0..1 progress of t through the window [a, b]
+fn tw(t: f64, a: f64, b: f64, e: bframes.easing.Easing) -> f64 {
+    if b <= a {
+        if t >= b { 1.0 } else { 0.0 }
+    } else {
+        bframes.easing.ease(e, sat((t - a) / (b - a)))
+    }
+}
+
+fn tw_expo(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseOutExpo) }
+fn tw_exc(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseOutCubic) }
+fn tw_exq(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseOutQuad) }
+fn tw_eio(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseInOutCubic) }
+fn tw_eic(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseInCubic) }
+fn tw_eib(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseInBack) }
+fn tw_eob(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseOutBack) }
+fn tw_sm(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .Smooth) }
+
+// fade in (EaseOutCubic) over [a, a+din], hold, fade out (EaseInOutCubic) over [b, b+dout]
+fn fade_io(t: f64, a: f64, din: f64, b: f64, dout: f64) -> f64 {
+    tw_exc(t, a, a + din) * (1.0 - tw_eio(t, b, b + dout))
+}
+
+// heartbeat (lub-dub) envelope: peaks at phase 0.05 and 0.30 of every 0.92 s beat
+fn hb(t: f64) -> f64 {
+    let p = frac(t / BEAT)
+    let a = (p - 0.05) / 0.05
+    let b = (p - 0.30) / 0.05
+    std.f64.exp(0.0 - a * a) + 0.55 * std.f64.exp(0.0 - b * b)
+}
+
+// deterministic hash -> 0..1
+fn hash01(i: u64, j: u64, salt: f64) -> f64 {
+    let v = std.f64.sin(i.to_f64() * 12.9898 + j.to_f64() * 78.233 + salt * 37.719) * 43758.5453
+    let f = v - std.f64.floor(v)
+    f
+}
+
+// ============================================================================
+// tiny string helpers (archival index / timecode)
+// ============================================================================
+
+fn pad4(n: u64) -> str {
+    if n < 10 { "000$n" } else if n < 100 { "00$n" } else if n < 1000 { "0$n" } else { "$n" }
+}
+
+fn pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+fn timecode(frame: u64) -> str {
+    let f = frame % 30
+    let s = (frame / 30) % 60
+    let m = frame / 1800
+    "00:${pad2(m)}:${pad2(s)}:${pad2(f)}"
+}
+
+// ============================================================================
+// node helpers
+// ============================================================================
+
+fn full_rect(col: bframes.color.Color) -> bframes.scene.Node {
+    bframes.scene.rect(0.0, 0.0, W, H, col)
+}
+
+// text with font / align / tracking / alpha set in one call
+fn txt(x: f64, y: f64, s: str, font: u64, size: f64, col: bframes.color.Color, align: bframes.geom.Align, tr: f64, a: f64) -> bframes.scene.Node {
+    bframes.scene.text(x, y, s, size, col).with_font(font).aligned(align).tracked(tr).opacity(a)
+}
+
+fn left(x: f64, y: f64, s: str, font: u64, size: f64, col: bframes.color.Color, a: f64) -> bframes.scene.Node {
+    txt(x, y, s, font, size, col, .Left, 0.0, a)
+}
+
+fn mid(x: f64, y: f64, s: str, font: u64, size: f64, col: bframes.color.Color, a: f64) -> bframes.scene.Node {
+    txt(x, y, s, font, size, col, .Center, 0.0, a)
+}
+
+fn right(x: f64, y: f64, s: str, font: u64, size: f64, col: bframes.color.Color, a: f64) -> bframes.scene.Node {
+    txt(x, y, s, font, size, col, .Right, 0.0, a)
+}
+
+// tracked-out openmono-cond caps (tracking in em)
+fn caps(x: f64, y: f64, s: str, size: f64, col: bframes.color.Color, align: bframes.geom.Align, track_em: f64, a: f64) -> bframes.scene.Node {
+    txt(x, y, s, F_COND, size, col, align, track_em * size, a)
+}
+
+// Anton display line: tight tracking (-2%), given colour + alpha
+fn anton(x: f64, y: f64, s: str, size: f64, col: bframes.color.Color, align: bframes.geom.Align, a: f64) -> bframes.scene.Node {
+    txt(x, y, s, F_ANTON, size, col, align, 0.0 - 0.02 * size, a)
+}
+
+// circle with radial gradient fill (glow / orb / fog)
+fn radial_circle(cx: f64, cy: f64, r: f64, gx: f64, gy: f64, gr: f64, from: bframes.color.Color, to: bframes.color.Color) -> bframes.scene.Node {
+    let paint = bframes.canvas.Paint.Radial(bframes.canvas.RadialGrad { cx: gx - cx, cy: gy - cy, r: gr, from: from, to: to })
+    bframes.scene.circle(cx, cy, r, from).fill(paint)
+}
+
+// soft glow centred at (cx, cy)
+fn glow(cx: f64, cy: f64, r: f64, from: bframes.color.Color, to: bframes.color.Color) -> bframes.scene.Node {
+    radial_circle(cx, cy, r, cx, cy, r, from, to)
+}
+
+// ellipse with radial gradient centred inside the ellipse (local centre)
+fn radial_ellipse(cx: f64, cy: f64, rx: f64, ry: f64, deg: f64, from: bframes.color.Color, to: bframes.color.Color) -> bframes.scene.Node {
+    let paint = bframes.canvas.Paint.Radial(bframes.canvas.RadialGrad { cx: 0.0, cy: 0.0, r: rx, from: from, to: to })
+    let n = bframes.scene.ellipse(cx, cy, rx, ry, from).fill(paint)
+    n.at(bframes.geom.then(bframes.geom.translate(cx, cy), bframes.geom.then(bframes.geom.rotate(deg), bframes.geom.translate(0.0 - cx, 0.0 - cy))))
+}
+
+// stroked circle (no fill)
+fn ring(cx: f64, cy: f64, r: f64, w: f64, col: bframes.color.Color) -> bframes.scene.Node {
+    let n = bframes.scene.circle(cx, cy, r, col)
+    n.paint = Option.None
+    n.stroke = Option.Some(col)
+    n.stroke_width = w
+    n
+}
+
+// stroked closed polygon (no fill)
+fn outline(pts: Vec<f64>, col: bframes.color.Color, w: f64) -> bframes.scene.Node {
+    let n = bframes.scene.poly(pts, col)
+    n.paint = Option.None
+    n.stroke = Option.Some(col)
+    n.stroke_width = w
+    n
+}
+
+// filled polygon with gradient paint in local polygon coordinates
+fn stroke_path(cmds: Vec<bframes.scene.Cmd>, col: bframes.color.Color, w: f64) -> bframes.scene.Node {
+    let n = bframes.scene.path(cmds, col)
+    n.paint = Option.None
+    n.stroke = Option.Some(col)
+    n.stroke_width = w
+    n
+}
+
+// affine: scale about pivot (px, py), then offset by (dx, dy) -- appended after the node's own transform
+fn pop(move n: bframes.scene.Node, px: f64, py: f64, s: f64, dx: f64, dy: f64) -> bframes.scene.Node {
+    let t1 = bframes.geom.translate(0.0 - px, 0.0 - py)
+    let t2 = bframes.geom.scale(s, s)
+    let t3 = bframes.geom.translate(px + dx, py + dy)
+    let tr = n.transform
+    n.at(bframes.geom.then(tr, bframes.geom.then(t1, bframes.geom.then(t2, t3))))
+}
+
+// ============================================================================
+// motifs: the Drop, the Pulse, Drips, Fog, Grain, Vignette, chrome
+// ============================================================================
+
+// The Drop orb (no outer glow): a bead of blood with a warm off-centre highlight,
+// dark near-black rim, a thin rim light bottom-right and a soft specular glint.
+fn drop_orb(cx: f64, cy: f64, r: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    // rim light crescent peeking out bottom-right (drawn under the body)
+    if r > 6.0 {
+        g.push(ring(cx + 0.045 * r, cy + 0.055 * r, r * 0.975, std.f64.max(0.075 * r, 1.0), col_arterial(0.55)))
+    }
+    // body: radial gradient, highlight off-centre top-left
+    let hi = bframes.color.mix(col_ember(1.0), col_bone(1.0), 0.22)
+    g.push(radial_circle(cx, cy, r, cx - 0.34 * r, cy - 0.40 * r, 1.68 * r, col_ember(1.0), col_oxblood(1.0)))
+    g.push(radial_circle(cx, cy, r, cx - 0.34 * r, cy - 0.40 * r, 1.12 * r, hi, col_blood(1.0)).opacity(0.0))
+    // shade overlay: darkens the rim to near-black
+    g.push(radial_circle(cx, cy, r, cx - 0.16 * r, cy - 0.18 * r, 1.42 * r, col_void(0.0), col_void(0.82)))
+    // inner caustic glow bottom-right (translucency)
+    g.push(radial_ellipse(cx + 0.26 * r, cy + 0.36 * r, 0.44 * r, 0.26 * r, 32.0, col_ember(0.34), col_ember(0.0)))
+    // specular highlight top-left
+    g.push(radial_ellipse(cx - 0.36 * r, cy - 0.42 * r, 0.25 * r, 0.135 * r, -38.0, col_bone(0.88), col_bone(0.0)))
+    // tiny secondary glint
+    if r > 8.0 {
+        g.push(radial_circle(cx - 0.06 * r, cy - 0.60 * r, 0.075 * r, cx - 0.06 * r, cy - 0.60 * r, 0.075 * r, col_bone(0.55), col_bone(0.0)))
+    }
+    bframes.scene.group(g)
+}
+
+// The Drop with its soft ember glow, pulsing on the heartbeat.
+fn drop(cx: f64, cy: f64, r: f64, h: f64, glow_k: f64) -> bframes.scene.Node {
+    let rp = r * (1.0 + 0.055 * h)
+    let g: Vec<bframes.scene.Node> = []
+    if glow_k > 0.001 {
+        let gr = (r * 5.0 + 54.0) * (1.0 + 0.10 * h)
+        g.push(glow(cx, cy, gr, col_ember(0.20 * glow_k * (1.0 + 0.55 * h)), col_oxblood(0.0)))
+        g.push(glow(cx, cy, gr * 0.46, col_ember(0.30 * glow_k * (1.0 + 0.55 * h)), col_ember(0.0)))
+    }
+    g.push(drop_orb(cx, cy, rp))
+    bframes.scene.group(g)
+}
+
+// a thin capsule drip
+fn drip(x: f64, y: f64, len: f64, w: f64, a: f64) -> bframes.scene.Node {
+    bframes.scene.line(x, y, x, y + len, w, col_arterial(a))
+}
+
+// breathing fog blobs
+fn fog_layer(t: f64, k: f64, drift: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    if k <= 0.001 { return bframes.scene.group(g) }
+    let x1 = 1380.0 + 130.0 * std.f64.sin(t * 0.11 + drift)
+    let y1 = 330.0 + 46.0 * std.f64.cos(t * 0.09 + drift)
+    g.push(glow(x1, y1, 620.0, col_wire(0.42 * k), col_wire(0.0)))
+    let x2 = 420.0 + 110.0 * std.f64.cos(t * 0.08 + 1.7 + drift)
+    let y2 = 760.0 + 40.0 * std.f64.sin(t * 0.07 + 0.6 + drift)
+    g.push(glow(x2, y2, 560.0, col_oxblood(0.34 * k), col_oxblood(0.0)))
+    bframes.scene.group(g)
+}
+
+// deterministic sparse film grain: 1-2 px bone/ember dots, re-hashed every frame
+fn grain_layer(frame: u64, k: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    if k <= 0.001 { return bframes.scene.group(g) }
+    let n: u64 = 260
+    for i in 0..n {
+        let x = hash01(i, frame, 1.3) * W
+        let y = hash01(i, frame, 7.7) * H
+        let sz = if hash01(i, frame, 3.1) > 0.74 { 2.0 } else { 1.0 }
+        let a = (0.02 + 0.042 * hash01(i, frame, 9.9)) * k
+        let warm = hash01(i, frame, 5.5) > 0.45
+        let col = if warm { col_ember(a) } else { col_bone(a) }
+        g.push(bframes.scene.rect(std.f64.floor(x), std.f64.floor(y), sz, sz, col))
+    }
+    bframes.scene.group(g)
+}
+
+fn vignette_layer() -> bframes.scene.Node {
+    let paint = bframes.canvas.Paint.Radial(bframes.canvas.RadialGrad { cx: 960.0, cy: 540.0, r: 1380.0, from: col_black(0.0), to: col_black(0.78) })
+    bframes.scene.rect(0.0, 0.0, W, H, col_black(0.0)).fill(paint)
+}
+
+// archival chrome: wordmark top-left, act index top-right, frame/timecode bottom-left, corner ticks
+fn chrome(frame: u64, label: str, a: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    if a <= 0.001 { return bframes.scene.group(g) }
+    g.push(txt(96.0, 92.0, "bframes", F_BRAND, 26.0, col_mist(1.0), .Left, 0.0, 0.9 * a))
+    g.push(caps(1824.0, 91.0, label, 22.0, col_mist(1.0), .Right, 0.16, 0.9 * a))
+    g.push(txt(96.0, 1000.0, "FRAME ${pad4(frame)}  ·  ${timecode(frame)}", F_MONO, 20.0, col_mist(1.0), .Left, 0.0, 0.55 * a))
+    let arm = 13.0
+    let tick = col_wire(1.0)
+    let ta = 1.0 * a
+    g.push(bframes.scene.line(96.0, 72.0, 96.0 + arm, 72.0, 1.5, col_ash(0.9 * ta)))
+    g.push(bframes.scene.line(96.0, 72.0, 96.0, 72.0 + arm, 1.5, col_ash(0.9 * ta)))
+    g.push(bframes.scene.line(1824.0, 72.0, 1824.0 - arm, 72.0, 1.5, col_ash(0.9 * ta)))
+    g.push(bframes.scene.line(1824.0, 72.0, 1824.0, 72.0 + arm, 1.5, col_ash(0.9 * ta)))
+    g.push(bframes.scene.line(96.0, 1008.0, 96.0 + arm, 1008.0, 1.5, col_ash(0.9 * ta)))
+    g.push(bframes.scene.line(96.0, 1008.0, 96.0, 1008.0 - arm, 1.5, col_ash(0.9 * ta)))
+    g.push(bframes.scene.line(1824.0, 1008.0, 1824.0 - arm, 1008.0, 1.5, col_ash(0.9 * ta)))
+    g.push(bframes.scene.line(1824.0, 1008.0, 1824.0, 1008.0 - arm, 1.5, col_ash(0.9 * ta)))
+    bframes.scene.group(g)
+}
+
+// caption: mono-italic line that fades in with a small upward slide
+fn caption_line(cx: f64, y: f64, s: str, size: f64, col: bframes.color.Color, a: f64, rise: f64) -> bframes.scene.Node {
+    mid(cx, y + rise, s, F_ITAL, size, col, a)
+}
+
+// ============================================================================
+// ACT I — THE DROP (0.00 - 9.20 s, beats 0-10, frames 0-276)
+// ============================================================================
+
+// ECG point list (flat x,y pairs) from x=0 to head at baseline base_y, with QRS
+// complexes at xs (only complexes fully left of the head are emitted).
+fn ecg_pts(base_y: f64, head: f64, xs: [f64], amp: f64) -> Vec<f64> {
+    let p: Vec<f64> = []
+    if head <= 0.0 { return p }
+    p.push(0.0)
+    p.push(base_y)
+    for x0 in xs {
+        if x0 + 84.0 <= head {
+            p.push(x0 - 86.0)
+            p.push(base_y)
+            // P wave
+            p.push(x0 - 74.0)
+            p.push(base_y - 9.0 * amp)
+            p.push(x0 - 62.0)
+            p.push(base_y - 14.0 * amp)
+            p.push(x0 - 50.0)
+            p.push(base_y - 9.0 * amp)
+            p.push(x0 - 38.0)
+            p.push(base_y)
+            // Q
+            p.push(x0 - 8.0)
+            p.push(base_y + 12.0 * amp)
+            // R
+            p.push(x0)
+            p.push(base_y - 118.0 * amp)
+            // S
+            p.push(x0 + 9.0)
+            p.push(base_y + 36.0 * amp)
+            p.push(x0 + 17.0)
+            p.push(base_y)
+            // T wave
+            p.push(x0 + 40.0)
+            p.push(base_y - 15.0 * amp)
+            p.push(x0 + 54.0)
+            p.push(base_y - 21.0 * amp)
+            p.push(x0 + 68.0)
+            p.push(base_y - 14.0 * amp)
+            p.push(x0 + 82.0)
+            p.push(base_y)
+        }
+    }
+    p.push(head)
+    p.push(base_y)
+    p
+}
+
+fn pts_to_cmds(p: [f64]) -> Vec<bframes.scene.Cmd> {
+    let cmds: Vec<bframes.scene.Cmd> = []
+    let n = p.len() / 2
+    let i: u64 = 0
+    while i < n {
+        if i == 0 {
+            cmds.push(bframes.scene.move_to(p[0], p[1]))
+        } else {
+            cmds.push(bframes.scene.line_to(p[i * 2], p[i * 2 + 1]))
+        }
+        i += 1
+    }
+    cmds
+}
+
+fn act1(t: f64, frame: u64) -> bframes.scene.Node {
+    let h = hb(t)
+    let g: Vec<bframes.scene.Node> = []
+    g.push(full_rect(col_void(1.0)))
+    g.push(fog_layer(t, 0.55, 0.0))
+
+    // drips begin around 3.0, in the dark behind everything
+    let dg: Vec<bframes.scene.Node> = []
+    let dxs: [f64] = [268.0, 592.0, 1184.0, 1422.0, 1716.0]
+    let dsp: [f64] = [72.0, 104.0, 88.0, 118.0, 64.0]
+    let dln: [f64] = [64.0, 96.0, 78.0, 110.0, 58.0]
+    let dwd: [f64] = [4.0, 5.0, 3.5, 6.0, 3.5]
+    let dst: [f64] = [2.9, 3.25, 3.6, 3.05, 3.9]
+    for i in 0..5 {
+        let age = t - dst[i]
+        if age > 0.0 {
+            let y = 0.0 - dln[i] + dsp[i] * age
+            if y < H {
+                let a = 0.36 * sat(age / 0.9)
+                dg.push(drip(dxs[i], y, dln[i], dwd[i], a))
+            }
+        }
+    }
+    g.push(bframes.scene.group(dg))
+
+    // the fog wake that rises behind the drop from 4.60
+    let wake_r = 200.0 + 520.0 * tw_exc(t, 4.6, 8.8)
+    let wake_a = tw_eio(t, 4.5, 6.6)
+    if wake_a > 0.001 {
+        g.push(glow(960.0, 500.0, wake_r, col_blood(0.27 * wake_a * (1.0 + 0.18 * h)), col_oxblood(0.0)))
+        g.push(glow(960.0, 500.0, wake_r * 0.52, col_oxblood(0.34 * wake_a), col_oxblood(0.0)))
+    }
+
+    // The Pulse: ECG line drawing across the frame 5.52 -> 8.28 (EaseInOutCubic)
+    let u = tw_eio(t, 5.52, 8.28)
+    let head = W * u
+    if t > 5.52 {
+        let xs: [f64] = [320.0, 960.0, 1600.0]
+        let amp = 0.42 + 0.58 * h
+        let base_y = 500.0
+        let pulse_fade = 1.0 - 0.35 * tw_eio(t, 8.3, 9.2)
+        g.push(bframes.scene.line(0.0, base_y, head, base_y, 3.0, col_arterial(0.26 * pulse_fade)))
+        if head > 0.0 {
+            let pts = ecg_pts(base_y, head, xs, amp)
+            if pts.len() >= 4 {
+                g.push(stroke_path(pts_to_cmds(pts), col_arterial(0.85 * (0.6 + 0.4 * h) * pulse_fade), 3.0))
+            }
+        }
+        // glowing draw head
+        let ha = tw_exc(t, 5.52, 5.8) * (1.0 - tw_exc(t, 8.28, 8.55))
+        if ha > 0.001 && head > 2.0 {
+            g.push(glow(head, base_y, 34.0, col_ember(0.55 * ha), col_ember(0.0)))
+            g.push(glow(head, base_y, 8.0, col_bone(0.95 * ha), col_ember(0.0)))
+        }
+    }
+
+    // camera group: the Drop and its glow, slow push-in 1.0 -> 1.18 around (960, 500)
+    let cam = 1.0 + 0.18 * tw_eio(t, 4.6, 9.2)
+    let dlayers: Vec<bframes.scene.Node> = []
+    let r = 2.0 + 12.0 * tw_io_dummy(t) + 16.0 * tw_eio(t, 4.6, 8.2)
+    // glow: bursts on beats 0, 1, 2 then settles; swells 4.60 -> 8.8
+    let gain = 0.92 - 0.60 * tw_exc(t, 1.84, 3.4)
+    let base_r = 44.0 + 150.0 * tw_exc(t, 0.05, 1.95) + 280.0 * tw_eio(t, 4.6, 8.9)
+    let gr = base_r * (1.0 + gain * h)
+    let ga = tw_sm(t, 0.0, 0.5)
+    if ga > 0.001 {
+        dlayers.push(glow(960.0, 500.0, gr, col_ember(0.22 * ga * (1.0 + 0.45 * h)), col_oxblood(0.0)))
+        dlayers.push(glow(960.0, 500.0, gr * 0.42, col_arterial((0.26 + 0.18 * h) * ga), col_ember(0.0)))
+    }
+    // the bead itself: r 2 -> 14 over 1.84-4.60, 14 -> 30 over 4.60-8.20
+    let da = tw_exc(t, 0.55, 1.1)
+    if da > 0.001 {
+        dlayers.push(bframes.scene.group([drop_orb(960.0, 500.0, r * (1.0 + 0.055 * h))]).opacity(da))
+    }
+    let cam_nodes: Vec<bframes.scene.Node> = [bframes.scene.group(dlayers).at(bframes.geom.then(bframes.geom.translate(0.0 - 960.0, 0.0 - 500.0), bframes.geom.then(bframes.geom.scale(cam, cam), bframes.geom.translate(960.0, 500.0))))]
+    g.push(bframes.scene.group(cam_nodes))
+
+    // caption (2.76 -> gone by 5.5)
+    let ca = fade_io(t, 2.76, 0.7, 4.85, 0.65)
+    if ca > 0.001 {
+        let rise = 22.0 * (1.0 - tw_exc(t, 2.76, 3.56))
+        g.push(caption_line(960.0, 646.0, "Every frame begins as a single line.", 40.0, col_bone(1.0), ca, rise))
+    }
+    // bottom-right spec line from 8.28
+    let sa = tw_exc(t, 8.28, 8.8)
+    if sa > 0.001 {
+        g.push(txt(1824.0, 1000.0, "bframes.video.spec(1920, 1080, 30, 1380)", F_ITAL, 24.0, col_mist(1.0), .Right, 0.0, 0.95 * sa))
+    }
+    g.push(chrome(frame, "01 / THE DROP", tw_exc(t, 0.15, 0.9) * (1.0 - 0.7 * tw_eio(t, 8.36, 9.2))))
+
+    // tension dim before the cut
+    let dim = 1.0 - 0.26 * tw_eio(t, 8.3, 9.2)
+    let out: Vec<bframes.scene.Node> = [bframes.scene.group(g).opacity(dim)]
+    bframes.scene.group(out)
+}
+
+fn tw_io_dummy(t: f64) -> f64 {
+    tw_eio(t, 1.84, 4.6)
+}
+
+
+// ============================================================================
+// ACT II — THE LANGUAGE (9.20 - 21.16 s, beats 10-23, frames 276-635)
+// ============================================================================
+
+// faint wire grid, 96 px pitch, symmetric about the frame centre
+fn grid_layer(a: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    if a <= 0.001 { return bframes.scene.group(g) }
+    let c = col_wire(0.60 * a)
+    for k in 0..19 {
+        let x = 96.0 + 96.0 * k.to_f64()
+        g.push(bframes.scene.line(x, 0.0, x, H, 1.0, c))
+    }
+    for k in 0..11 {
+        let y = 60.0 + 96.0 * k.to_f64()
+        g.push(bframes.scene.line(0.0, y, W, y, 1.0, c))
+    }
+    bframes.scene.group(g)
+}
+
+// one of the three opening statements: Anton slam + mono code line under it
+fn statement(t: f64, t0: f64, base: f64, head: str, code: str, w_head: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    let a_in = tw_expo(t, t0, t0 + 0.14)
+    if a_in <= 0.001 { return bframes.scene.group(g) }
+    let a_out = tw_eic(t, 14.40, 14.70)
+    let a = a_in * (1.0 - a_out)
+    let dy = 0.0 - 30.0 * a_out
+    let sc = (1.0 + 0.06 * (1.0 - tw_expo(t, t0, t0 + 0.28))) * (1.0 + 0.02 * a_out)
+    let px = 1800.0 - w_head * 0.5
+    let py = base - 0.42 * 160.0
+    let n = anton(1800.0, base, head, 160.0, col_bone(1.0), .Right, a)
+    g.push(pop(n, px, py, sc, 0.0, dy))
+    let ca = tw_exc(t, t0 + 0.15, t0 + 0.55) * (1.0 - a_out)
+    if ca > 0.001 {
+        g.push(txt(1800.0, base + 46.0, code, F_ITAL, 30.0, col_mist(1.0), .Right, 0.0, 0.95 * ca).moved(0.0, dy))
+    }
+    bframes.scene.group(g)
+}
+
+// "Every frame is a tree." beat: code types on the left, shapes pop on the right
+fn code_line_at(x: f64, y: f64, s: str, size: f64, t: f64, ts: f64, dur: f64, a: f64) -> bframes.scene.Node {
+    let p = sat((t - ts) / dur)
+    let n_all = s.len()
+    let n = (p * n_all.to_f64()).to_i64().to_u64()
+    if n == 0 || a <= 0.001 { return bframes.scene.group([]) }
+    let shown = if n >= n_all { s } else { s[0..n] }
+    txt(x, y, shown, F_ITAL, size, col_frost(1.0), .Left, 0.0, a)
+}
+
+// 4-point sparkle polygon centred on the origin
+fn star4_pts(ro: f64, ri: f64) -> Vec<f64> {
+    let p: Vec<f64> = []
+    for k in 0..8 {
+        let a = std.f64.TAU * k.to_f64() / 8.0
+        let r = if k % 2 == 0 { ro } else { ri }
+        p.push(r * std.f64.cos(a))
+        p.push(r * std.f64.sin(a))
+    }
+    p
+}
+
+// n-point star outline centred on the origin
+fn star_pts(n: u64, ro: f64, ri: f64) -> Vec<f64> {
+    let p: Vec<f64> = []
+    let m = n * 2
+    for k in 0..m {
+        let a = std.f64.TAU * k.to_f64() / m.to_f64() - std.f64.HALF_PI
+        let r = if k % 2 == 0 { ro } else { ri }
+        p.push(r * std.f64.cos(a))
+        p.push(r * std.f64.sin(a))
+    }
+    p
+}
+
+// regular polygon outline centred on the origin
+fn poly_pts(n: u64, r: f64) -> Vec<f64> {
+    let p: Vec<f64> = []
+    for k in 0..n {
+        let a = std.f64.TAU * k.to_f64() / n.to_f64() - std.f64.HALF_PI
+        p.push(r * std.f64.cos(a))
+        p.push(r * std.f64.sin(a))
+    }
+    p
+}
+
+fn tree_beat(t: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    // exit: fade + drift up 18.30 -> 18.72
+    let out = tw_eic(t, 18.30, 18.72)
+    let ga = 1.0 - out
+    if ga <= 0.001 { return bframes.scene.group(g) }
+    let dy = 0.0 - 28.0 * out
+
+    let inner: Vec<bframes.scene.Node> = []
+    // headline
+    {
+        let a = tw_expo(t, 16.56, 16.74)
+        let sc = 1.0 + 0.06 * (1.0 - tw_expo(t, 16.56, 16.94))
+        let n = anton(140.0, 300.0, "Every frame is a tree.", 120.0, col_bone(1.0), .Left, a)
+        inner.push(pop(n, 140.0 + 511.0, 300.0 - 48.0, sc, 0.0, 0.0))
+    }
+    // code lines (one every 0.28 s from 16.60)
+    let lines: [str] = [
+        "let card = scene.round_rect(0, 0, 420, 300, 36, oxblood)",
+        "    .fill(Paint.Linear(...))",
+        "    .stroke(3.0, bone)",
+        "let drop = scene.circle(0, 0, 96, arterial)",
+        "    .fill(Paint.Radial(...))",
+        "group([card, drop]).rotated(-6)   // -> eases to 0 deg",
+    ]
+    for i in 0..6 {
+        let ts = 16.60 + 0.28 * i.to_f64()
+        inner.push(code_line_at(140.0, 430.0 + 48.0 * i.to_f64(), lines[i], 28.0, t, ts, 0.24, 1.0))
+    }
+
+    // live scene tree on the right, centred at (1350, 560)
+    let shapes: Vec<bframes.scene.Node> = []
+    // card
+    let c_pop = tw_eob(t, 17.30, 17.75)
+    if c_pop > 0.001 {
+        let cs = 0.55 + 0.45 * c_pop
+        let lin = bframes.canvas.Paint.Linear(bframes.canvas.LinearGrad { x1: 0.0 - 210.0, y1: 0.0 - 150.0, x2: 210.0, y2: 150.0, from: bframes.color.rgb(122, 17, 28), to: bframes.color.rgb(26, 7, 13) })
+        let card = bframes.scene.round_rect(0.0 - 210.0, 0.0 - 150.0, 420.0, 300.0, 36.0, col_oxblood(1.0)).fill(lin).stroke(3.0, col_bone(0.92)).scaled(cs, cs)
+        shapes.push(card.opacity(tw_exc(t, 17.30, 17.5)))
+    }
+    // drop orb on the card
+    let d_pop = tw_eob(t, 17.80, 18.25)
+    if d_pop > 0.001 {
+        let ds = 0.30 + 0.70 * d_pop
+        shapes.push(bframes.scene.group([drop_orb(0.0, 0.0, 80.0)]).at(bframes.geom.then(bframes.geom.scale(ds, ds), bframes.geom.translate(0.0 - 116.0, 0.0))).opacity(tw_exc(t, 17.80, 18.0)))
+    }
+    // BLOOD stamp
+    let t_pop = tw_expo(t, 18.06, 18.42)
+    if t_pop > 0.001 {
+        let n = anton(0.0, 30.0, "BLOOD", 84.0, col_bone(1.0), .Left, t_pop)
+        shapes.push(pop(n, 96.0, 2.0, 1.0 + 0.35 * (1.0 - t_pop), 0.0, 0.0))
+    }
+    // sparkle
+    let s_pop = tw_eob(t, 18.10, 18.50)
+    if s_pop > 0.001 {
+        let ss = s_pop
+        let sp = bframes.scene.poly(star4_pts(30.0, 7.0), col_ember(1.0))
+        let sc = 1.0 + 0.25 * std.f64.sin((t - 18.1) * 4.2)
+        let n = sp.at(bframes.geom.then(bframes.geom.scale(ss * sc, ss * sc), bframes.geom.then(bframes.geom.translate(148.0, 0.0 - 88.0), bframes.geom.identity())))
+        shapes.push(n)
+        shapes.push(glow(148.0, 0.0 - 88.0, 60.0 * ss, col_ember(0.34 * t_pop), col_ember(0.0)))
+    }
+    // thin rule under BLOOD grows with the stamp
+    if t_pop > 0.001 {
+        shapes.push(bframes.scene.line(0.0, 54.0, 0.0 + 120.0 * t_pop, 54.0, 2.0, col_ember(0.8)).opacity(t_pop))
+    }
+    // rotate the whole group from -6 deg to 0
+    let rot = 0.0 - 6.0 * (1.0 - tw_eio(t, 17.30, 18.45))
+    let tg = bframes.scene.group(shapes).at(bframes.geom.then(bframes.geom.translate(1350.0, 560.0), bframes.geom.rotate(rot)))
+    inner.push(tg)
+    g.push(bframes.scene.group(inner).moved(0.0, dy).opacity(ga))
+    bframes.scene.group(g)
+}
+
+// stats row: 0 GPU / 0 dependencies / 100% Blood
+fn stats_beat(t: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    if t < 18.40 { return bframes.scene.group(g) }
+    let h = hb(t)
+    // tension glow flicker 20.85 -> 21.16
+    let fl = tw_exc(t, 20.82, 21.0)
+    if fl > 0.001 {
+        let fk = 0.5 + 0.5 * std.f64.sin(t * 61.0) * std.f64.sin(t * 37.0)
+        g.push(glow(960.0, 560.0, 660.0, col_blood(0.16 * fl * (0.55 + 0.45 * fk)), col_oxblood(0.0)))
+    }
+    // top rule growing from centre
+    let rw = 720.0 * tw_expo(t, 18.40, 19.05)
+    g.push(bframes.scene.line(960.0 - rw, 412.0, 960.0 + rw, 412.0, 1.5, col_wire(1.0)).opacity(0.95))
+    // column hairlines
+    let hl = tw_expo(t, 18.85, 19.45)
+    if hl > 0.001 {
+        let hy = 260.0 * hl
+        g.push(bframes.scene.line(800.0, 560.0 - hy, 800.0, 560.0 + hy, 1.5, col_wire(1.0)))
+        g.push(bframes.scene.line(1211.0, 560.0 - hy, 1211.0, 560.0 + hy, 1.5, col_wire(1.0)))
+    }
+    let nums: [str] = ["0", "0", "100%"]
+    let labs: [str] = ["GPU", "DEPENDENCIES", "BLOOD"]
+    let cxs: [f64] = [560.0, 1040.0, 1560.0]
+    let nw: [f64] = [99.0, 99.0, 451.0]
+    for i in 0..3 {
+        let tk = 18.40 + 0.92 * i.to_f64()
+        let p = tw_eob(t, tk, tk + 0.46)
+        let a = tw_exc(t, tk, tk + 0.22)
+        if a > 0.001 {
+            let sc = 0.70 + 0.30 * p
+            let n = anton(cxs[i], 590.0, nums[i], 200.0, col_bone(1.0), .Center, a)
+            g.push(pop(n, cxs[i], 590.0 - 84.0, sc, 0.0, 0.0))
+            let la = tw_exc(t, tk + 0.15, tk + 0.50)
+            let ldy = 12.0 * (1.0 - tw_expo(t, tk + 0.15, tk + 0.60))
+            g.push(caps(cxs[i], 676.0 + ldy, labs[i], 30.0, col_mist(1.0), .Center, 0.24, la))
+        }
+    }
+    // bottom caption
+    let ba = tw_exc(t, 19.30, 19.95)
+    g.push(txt(960.0, 812.0, "// rasteriser · typography · motion · sound · video", F_MONO, 24.0, col_mist(1.0), .Center, 0.0, 0.85 * ba))
+    bframes.scene.group(g)
+}
+
+fn act2(t: f64, frame: u64) -> bframes.scene.Node {
+    let h = hb(t)
+    let g: Vec<bframes.scene.Node> = []
+    g.push(full_rect(col_coal(1.0)))
+    g.push(grid_layer(tw_exc(t, 9.20, 10.6)))
+    g.push(fog_layer(t, 0.45, 1.3))
+
+    // the Drop, relocated to the left third
+    let ent = tw_eob(t, 9.20, 9.80)
+    let swell = if t >= 14.72 { 0.42 * std.f64.exp(0.0 - (t - 14.72) / 0.24) } else { 0.0 }
+    let hitg = if t >= 14.72 { 0.5 * std.f64.exp(0.0 - (t - 14.72) / 0.35) } else { 0.0 }
+    let dr = 26.0 * (0.5 + 0.5 * ent) * (1.0 + swell)
+    g.push(drop(360.0, 520.0, dr, h, 0.9 * (1.0 + hitg)).opacity(tw_exc(t, 9.20, 9.55)))
+
+    // three statements (right-aligned to the right margin, drop on the left)
+    g.push(statement(t, 9.20, 380.0, "NO EDITOR.", "bframes.scene.text(x, y, s, size, col)", 630.0))
+    g.push(statement(t, 11.04, 596.0, "NO TIMELINE.", "bframes.anim.track(keys).value(t)", 762.0))
+    g.push(statement(t, 12.88, 812.0, "NO AFTER EFFECTS.", "bframes.video.render_range(spec, draw)", 1088.0))
+
+    // JUST BLOOD. (14.72)
+    let ja = tw_expo(t, 14.72, 14.86)
+    if ja > 0.001 && t < 16.60 {
+        let jout = tw_eic(t, 15.95, 16.45)
+        let a = ja * (1.0 - jout)
+        let dy = 0.0 - 34.0 * jout
+        let sc = (1.0 + 0.12 * (1.0 - tw_expo(t, 14.72, 15.12))) * (1.0 + 0.02 * jout)
+        // red glow behind + quick decay
+        let gk = tw_exc(t, 14.72, 14.95) * (0.72 + 0.28 * std.f64.exp(0.0 - (t - 14.72) / 0.5)) * (1.0 - jout)
+        g.push(glow(1270.0, 470.0, 780.0, col_arterial(0.20 * gk), col_oxblood(0.0)))
+        g.push(glow(1270.0, 470.0, 430.0, col_blood(0.34 * gk), col_oxblood(0.0)))
+        let n = anton(1800.0, 560.0, "JUST BLOOD.", 230.0, col_arterial(1.0), .Right, a)
+        // subtle hot core so the arterial type reads as lit, not flat
+        g.push(pop(n, 1800.0, 560.0 - 96.0, sc, 0.0, dy))
+        let ma = tw_exc(t, 14.95, 15.40) * (1.0 - jout)
+        g.push(txt(1800.0, 626.0, "bframes.easing.ease(.EaseOutExpo, u)", F_MONO, 30.0, col_bone(1.0), .Right, 0.0, 0.92 * ma).moved(0.0, dy))
+    }
+
+    g.push(tree_beat(t))
+    g.push(stats_beat(t))
+    g.push(chrome(frame, "02 / THE LANGUAGE", tw_exc(t, 9.20, 9.70) * 0.92))
+    bframes.scene.group(g)
+}
+// ============================================================================
+// ACT II / III / IV (stubs for now)
+// ============================================================================
+
+
+
+// ============================================================================
+// ACT III — THE PROOF (21.16 - 31.28 s, beats 23-34, frames 635-938)
+// ============================================================================
+
+// polyline node from flat [x0, y0, x1, y1, ...]
+fn polyline(pts: Vec<f64>, col: bframes.color.Color, w: f64) -> bframes.scene.Node {
+    let cmds: Vec<bframes.scene.Cmd> = []
+    let n = pts.len() / 2
+    let i: u64 = 0
+    while i < n {
+        if i == 0 {
+            cmds.push(bframes.scene.move_to(pts[0], pts[1]))
+        } else {
+            cmds.push(bframes.scene.line_to(pts[i * 2], pts[i * 2 + 1]))
+        }
+        i += 1
+    }
+    stroke_path(cmds, col, w)
+}
+
+// --- capability card micro-demos (local coordinates 0..520 x 0..270) ---------
+
+// 01 MOTION: easing curve plot drawing itself, dot riding the curve
+fn demo_motion(t: f64, ts: f64) -> Vec<bframes.scene.Node> {
+    let g: Vec<bframes.scene.Node> = []
+    let x0 = 64.0
+    let x1 = 464.0
+    let yb = 214.0
+    let span = 120.0
+    let gc = col_wire(0.9)
+    // grid hairlines
+    for k in 1..5 {
+        let yy = yb - span * 0.25 * k.to_f64()
+        g.push(bframes.scene.line(x0, yy, x1, yy, 1.0, gc))
+        let xx = x0 + 100.0 * k.to_f64()
+        g.push(bframes.scene.line(xx, 76.0, xx, yb, 1.0, gc))
+    }
+    // axes
+    g.push(bframes.scene.line(x0, 74.0, x0, yb, 1.5, col_ash(1.0)))
+    g.push(bframes.scene.line(x0, yb, x1, yb, 1.5, col_ash(1.0)))
+    // ghost curve: EaseInOutCubic, full length
+    let ghost: Vec<f64> = []
+    for k in 0..=32 {
+        let u = k.to_f64() / 32.0
+        ghost.push(x0 + (x1 - x0) * u)
+        ghost.push(yb - span * bframes.easing.ease(.EaseInOutCubic, u))
+    }
+    g.push(polyline(ghost, col_bone(0.26), 2.0))
+    // hero curve: EaseOutBack (overshoots above 1), drawing in a loop
+    let p = frac((t - ts) / 2.4)
+    if p > 0.01 {
+        let pts: Vec<f64> = []
+        let steps = 44.0
+        let n = std.f64.floor(steps * p).to_i64()
+        let k: i64 = 0
+        while k <= n {
+            let u = p * k.to_f64() / std.f64.max(1.0, n.to_f64())
+            pts.push(x0 + (x1 - x0) * u)
+            pts.push(yb - span * bframes.easing.ease(.EaseOutBack, u))
+            k += 1
+        }
+        // exact head point
+        pts.push(x0 + (x1 - x0) * p)
+        pts.push(yb - span * bframes.easing.ease(.EaseOutBack, p))
+        g.push(polyline(pts, col_arterial(0.95), 4.0))
+        // dot riding the curve
+        let dx = x0 + (x1 - x0) * p
+        let dy = yb - span * bframes.easing.ease(.EaseOutBack, p)
+        g.push(glow(dx, dy, 30.0, col_ember(0.55), col_ember(0.0)))
+        g.push(bframes.scene.circle(dx, dy, 7.0, col_bone(1.0)))
+        g.push(bframes.scene.circle(dx - 2.0, dy - 2.0, 2.6, col_white_dummy()))
+    }
+    // tiny annotation
+    g.push(txt(492.0, 46.0, "ease(.EaseOutBack, u)", F_ITAL, 21.0, col_frost(1.0), .Right, 0.0, 0.80))
+    g.push(bframes.scene.circle(x1, yb - span, 4.0, col_ash(1.0)))
+    g
+}
+
+fn col_white_dummy() -> bframes.color.Color { bframes.color.rgba(255, 255, 255, 0.9) }
+
+// 02 TYPE: Anton specimen + rotating orbit ring with "Aa"
+fn demo_type(t: f64, ts: f64) -> Vec<bframes.scene.Node> {
+    let g: Vec<bframes.scene.Node> = []
+    let sh = 0.84 + 0.16 * std.f64.sin((t - ts) * 2.3)
+    g.push(anton(36.0, 180.0, "BLOOD", 96.0, col_bone(1.0), .Left, sh))
+    g.push(bframes.scene.line(36.0, 202.0, 36.0 + 224.8 * (0.35 + 0.65 * sh), 202.0, 2.0, col_ash(1.0)))
+    g.push(bframes.scene.line(36.0, 202.0, 261.0, 202.0, 1.0, col_wire(1.0)))
+    g.push(ring(398.0, 138.0, 54.0, 2.0, col_ash(0.95)))
+    g.push(ring(398.0, 138.0, 41.0, 1.0, col_wire(1.0)))
+    let ang = (t - ts) * 1.9
+    let ox = 398.0 + 54.0 * std.f64.cos(ang)
+    let oy = 138.0 + 54.0 * std.f64.sin(ang)
+    g.push(glow(ox, oy, 24.0, col_arterial(0.55), col_arterial(0.0)))
+    g.push(bframes.scene.circle(ox, oy, 5.5, col_arterial(1.0)))
+    g.push(txt(398.0, 158.0, "Aa", F_ITAL, 58.0, col_bone(1.0), .Center, 0.0, 0.95))
+    g
+}
+
+// 03 COLOUR: the Drop orb, pulsing, with the palette
+fn demo_colour(t: f64) -> Vec<bframes.scene.Node> {
+    let g: Vec<bframes.scene.Node> = []
+    let h = hb(t)
+    g.push(glow(260.0, 136.0, 134.0, col_ember(0.26 + 0.12 * h), col_oxblood(0.0)))
+    g.push(glow(260.0, 136.0, 66.0, col_ember(0.24 + 0.20 * h), col_ember(0.0)))
+    g.push(drop_orb(260.0, 136.0, 44.0 * (1.0 + 0.06 * h)))
+    let cols: [bframes.color.Color] = [col_rgb(74, 10, 18), col_rgb(163, 15, 28), col_rgb(255, 42, 60), col_rgb(255, 107, 74), col_rgb(239, 230, 216), col_rgb(138, 135, 148)]
+    for i in 0..6 {
+        g.push(bframes.scene.round_rect(137.0 + 42.0 * i.to_f64(), 230.0, 34.0, 12.0, 6.0, cols[i]).stroke(1.0, col_wire(1.0)))
+    }
+    g
+}
+
+fn col_rgb(r: u8, g: u8, b: u8) -> bframes.color.Color { bframes.color.rgb(r, g, b) }
+
+// 04 SOUND: 30 bars bouncing on the heartbeat
+fn demo_sound(t: f64) -> Vec<bframes.scene.Node> {
+    let g: Vec<bframes.scene.Node> = []
+    for i in 0..30 {
+        let wi = 0.35 + 0.65 * hash01(i, 77, 4.4)
+        let hbi = hb(t - i.to_f64() * 0.014)
+        let wob = 0.5 + 0.5 * std.f64.sin(t * 4.6 + i.to_f64() * 0.82)
+        let hgt0 = 9.0 + (84.0 * hbi + 20.0 * wob * wob) * wi
+        let hgt = if hgt0 > 112.0 { 112.0 } else { hgt0 }
+        let col = if wi > 0.70 { col_arterial(0.95) } else { col_bone(0.86) }
+        g.push(bframes.scene.round_rect(74.0 + 12.6 * i.to_f64(), 212.0 - hgt, 6.5, hgt, 3.25, col))
+    }
+    g.push(bframes.scene.line(64.0, 226.0, 464.0, 226.0, 1.5, col_wire(1.0)))
+    g
+}
+
+// 05 GEOMETRY: spinning triangle + star outline on a guide ring
+fn demo_geometry(t: f64, ts: f64) -> Vec<bframes.scene.Node> {
+    let g: Vec<bframes.scene.Node> = []
+    let cx = 260.0
+    let cy = 138.0
+    g.push(ring(cx, cy, 94.0, 1.5, col_wire(1.0)))
+    g.push(ring(cx, cy, 56.0, 1.0, col_wire(0.7)))
+    let th1 = 30.0 + (t - ts) * 27.0
+    g.push(outline(poly_pts(3, 66.0), col_arterial(0.95), 4.0).at(bframes.geom.then(bframes.geom.rotate(th1), bframes.geom.translate(cx, cy))))
+    let th2 = 0.0 - (t - ts) * 38.0
+    g.push(outline(star_pts(5, 44.0, 19.0), col_bone(0.82), 2.5).at(bframes.geom.then(bframes.geom.rotate(th2), bframes.geom.translate(cx, cy))))
+    let ang = (t - ts) * 1.2
+    let ox = cx + 94.0 * std.f64.cos(ang)
+    let oy = cy + 94.0 * std.f64.sin(ang)
+    g.push(glow(ox, oy, 24.0, col_ember(0.5), col_ember(0.0)))
+    g.push(bframes.scene.circle(ox, oy, 5.0, col_ember(1.0)))
+    g.push(bframes.scene.circle(cx, cy, 3.5, col_arterial(1.0)))
+    g
+}
+
+// 06 FRAMES: sliding film strip with the blue hello-world square
+fn demo_frames(t: f64, ts: f64) -> Vec<bframes.scene.Node> {
+    let g: Vec<bframes.scene.Node> = []
+    let strip: Vec<bframes.scene.Node> = []
+    let off = std.f64.rem_euclid((t - ts) * 46.0, 104.0)
+    let blue = bframes.color.rgb(47, 107, 255)
+    for k in 0..7 {
+        let fx = 44.0 - off + 104.0 * k.to_f64()
+        strip.push(bframes.scene.round_rect(fx, 98.0, 92.0, 62.0, 8.0, bframes.color.rgb(11, 7, 16)).stroke(2.0, col_ash(0.9)))
+        let sqx = fx + 10.0 + 44.0 * (0.5 + 0.5 * std.f64.sin((t - ts) * 2.4 + k.to_f64() * 1.15))
+        strip.push(bframes.scene.rect(sqx, 119.0, 20.0, 20.0, blue))
+    }
+    g.push(bframes.scene.group(strip).clipped(44.0, 84.0, 432.0, 90.0))
+    g.push(bframes.scene.line(44.0, 184.0, 476.0, 184.0, 1.0, col_wire(1.0)))
+    g.push(txt(44.0, 216.0, "hello.blood", F_ITAL, 22.0, col_mist(1.0), .Left, 0.0, 0.95))
+    let cs = ((t - ts) * 100.0).to_i64()
+    if cs < 0 {
+        g.push(txt(476.0, 216.0, "t = 0.00 s", F_ITAL, 22.0, col_mist(1.0), .Right, 0.0, 0.85))
+    } else {
+        g.push(txt(476.0, 216.0, "t = ${cs / 100}.${pad2((cs % 100).to_u64())} s", F_ITAL, 22.0, col_mist(1.0), .Right, 0.0, 0.85))
+    }
+    g
+}
+
+fn card_shell(t: f64, t0: f64, x0: f64, y0: f64, idx: u64, label: str, content: Vec<bframes.scene.Node>) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    let p = tw_eob(t, t0, t0 + 0.50)
+    if p <= 0.001 || t < t0 { return bframes.scene.group(g) }
+    let a_in = tw_exc(t, t0, t0 + 0.24)
+    let dim = tw_eio(t, 25.76, 26.45)
+    let out = 1.0 - tw_eio(t, 29.10, 29.85)
+    let a = a_in * out
+    if a <= 0.001 { return bframes.scene.group(g) }
+    let dim_bg = 1.0 - 0.76 * dim
+    let dim_ct = 1.0 - 0.80 * dim
+    let s = 0.84 + 0.16 * p
+    let fy = 3.5 * std.f64.sin((t - t0) * 1.1 + idx.to_f64() * 1.7)
+    let lin = bframes.canvas.Paint.Linear(bframes.canvas.LinearGrad { x1: 0.0, y1: 0.0, x2: 520.0, y2: 270.0, from: bframes.color.rgb(25, 17, 29), to: bframes.color.rgb(13, 9, 17) })
+    g.push(bframes.scene.round_rect(0.0, 0.0, 520.0, 270.0, 22.0, col_coal(1.0)).fill(lin).stroke(2.0, col_wire(1.0)).opacity(dim_bg))
+    g.push(caps(28.0, 46.0, label, 22.0, col_mist(1.0), .Left, 0.17, dim_ct))
+    g.push(bframes.scene.group(content).clipped(0.0, 0.0, 520.0, 270.0).opacity(dim_ct))
+    let t1 = bframes.geom.translate(0.0 - 260.0, 0.0 - 135.0)
+    let t2 = bframes.geom.scale(s, s)
+    let t3 = bframes.geom.translate(260.0, 135.0)
+    let tf = bframes.geom.then(bframes.geom.translate(x0, y0 + fy), bframes.geom.then(t1, bframes.geom.then(t2, t3)))
+    bframes.scene.group(g).at(tf).opacity(a)
+}
+
+// real code from this very program, streamed behind the dimmed cards
+fn stream_lines() -> Vec<str> {
+    let l: Vec<str> = [
+        "let t = f.seconds()",
+        "let h = hb(t)",
+        "let g: Vec<bframes.scene.Node> = []",
+        "g.push(full_rect(col_void(1.0)))",
+        "g.push(fog_layer(t, 0.55, 0.0))",
+        "let head = W * tw_eio(t, 5.52, 8.28)",
+        "g.push(chrome(frame, \"01 / THE DROP\", a))",
+        "let cam = 1.0 + 0.18 * tw_eio(t, 4.6, 9.2)",
+        "let r = 2.0 + 12.0 * tw_eio(t, 1.84, 4.6)",
+        "dlayers.push(drop_orb(960.0, 500.0, r, da))",
+        "let wake_r = 200.0 + 520.0 * tw_exc(t, 4.6, 8.8)",
+        "if t < 9.2 { layers.push(act1(t, idx)) }",
+        "else if t < 21.16 { layers.push(act2(t, idx)) }",
+        "else if t < 31.28 { layers.push(act3(t, idx)) }",
+        "layers.push(grain_layer(idx, 1.0))",
+        "layers.push(vignette_layer())",
+        "let xs: [f64] = [320.0, 960.0, 1600.0]",
+        "let amp = 0.42 + 0.58 * h",
+        "p.push(x0 - 74.0, base_y - 9.0 * amp)",
+        "let sc = 1.0 + 0.06 * (1.0 - tw_expo(t, t0, t0 + 0.28))",
+        "g.push(glow(x1, y1, 620.0, col_wire(0.42 * k), col_wire(0.0)))",
+        "let v = hash01(i, frame, 1.3) * W",
+        "let fo = tw_eio(t, 45.42, 45.93)",
+        "bframes.video.run_cli(spec(), fonts, draw, \"launch\")",
+        "g.push(bframes.scene.round_rect(0.0, 0.0, 520.0, 270.0, 22.0))",
+        "g.push(caps(28.0, 46.0, label, 22.0, col_mist(1.0)))",
+        "let k = 0",
+        "while k <= n { k += 1 }",
+        "let tf = bframes.geom.then(bframes.geom.translate(x0, y0))",
+        "g.push(pop(n, px, py, sc, 0.0, dy))",
+    ]
+    l
+}
+
+fn code_stream(t: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    let a = tw_eio(t, 25.9, 26.8) * (1.0 - tw_eio(t, 29.2, 30.05))
+    if a <= 0.001 { return bframes.scene.group(g) }
+    let lines = stream_lines()
+    let n = lines.len()
+    let lh = 35.0
+    let total = lh * n.to_f64()
+    let xs: [f64] = [130.0, 1000.0]
+    let sp: [f64] = [24.0, 36.0]
+    let offs: [f64] = [0.0, 173.0]
+    for c in 0..2 {
+        let scroll = std.f64.rem_euclid(t * sp[c] + offs[c], total)
+        for k in 0..(2 * n) {
+            let yy = 960.0 + lh * k.to_f64() - scroll
+            if yy > 344.0 && yy < 962.0 {
+                // fade the column out toward the top and bottom of the band
+                let edge = tw_sm(yy, 344.0, 440.0) * (1.0 - tw_sm(yy, 880.0, 962.0))
+                g.push(txt(xs[c], yy, lines[k % n], F_MONO, 22.0, col_frost(1.0), .Left, 0.0, 0.070 * a * edge))
+            }
+        }
+    }
+    bframes.scene.group(g).clipped(96.0, 340.0, 1728.0, 628.0)
+}
+
+fn act3(t: f64, frame: u64) -> bframes.scene.Node {
+    let h = hb(t)
+    let g: Vec<bframes.scene.Node> = []
+    g.push(full_rect(col_void(1.0)))
+    // the grid fades down for the proof; fog drifts
+    g.push(grid_layer(0.55 * (1.0 - tw_eio(t, 21.16, 22.6))))
+    g.push(fog_layer(t, 0.5, 2.1))
+
+    // global exit: everything fades to dark by ~31.1
+    let fin = 1.0 - tw_eio(t, 30.52, 31.10)
+
+    // ---- heading 1: fframes, but in Blood. (21.16 - 25.76)
+    if t < 26.2 {
+        let hout = tw_eic(t, 25.76, 26.08)
+        let a = tw_expo(t, 21.20, 21.42) * (1.0 - hout) * fin
+        let sc = (1.0 + 0.08 * (1.0 - tw_expo(t, 21.16, 21.58))) * (1.0 + 0.025 * hout)
+        let n = anton(960.0, 210.0, "fframes, but in Blood.", 150.0, col_bone(1.0), .Center, a)
+        g.push(pop(n, 960.0, 210.0 - 62.0, sc, 0.0, 0.0 - 22.0 * hout))
+        let sa = tw_exc(t, 21.45, 21.95) * (1.0 - hout) * fin
+        if sa > 0.001 {
+            g.push(txt(960.0, 268.0, "bframes — video vibe coding, in Blood.", F_ITAL, 30.0, col_mist(1.0), .Center, 0.0, 0.95 * sa).moved(0.0, 0.0 - 22.0 * hout))
+        }
+    }
+
+
+    // ---- six capability cards (staggered by 0.30 s from 21.40)
+    let t0s: [f64] = [21.40, 21.70, 22.00, 22.30, 22.60, 22.90]
+    let cxs: [f64] = [120.0, 700.0, 1280.0]
+    let cys: [f64] = [350.0, 665.0]
+    let labels: [str] = ["01 / MOTION", "02 / TYPE", "03 / COLOUR", "04 / SOUND", "05 / GEOMETRY", "06 / FRAMES"]
+    for i in 0..6 {
+        let col = i % 3
+        let row = i / 3
+        let t0 = t0s[i]
+        if t >= t0 && t < 30.0 {
+            let content: Vec<bframes.scene.Node> = if i == 0 {
+                demo_motion(t, t0)
+            } else if i == 1 {
+                demo_type(t, t0)
+            } else if i == 2 {
+                demo_colour(t)
+            } else if i == 3 {
+                demo_sound(t)
+            } else if i == 4 {
+                demo_geometry(t, t0)
+            } else {
+                demo_frames(t, t0)
+            }
+            g.push(card_shell(t, t0, cxs[col], cys[row], i, labels[i], content))
+        }
+    }
+
+    // ---- code stream (frost, low alpha) scrolling over the dimmed card grid
+    if t > 25.8 && t < 30.1 { g.push(code_stream(t)) }
+
+    // ---- heading 2: RENDERED BY BLOOD. (25.76 ->)
+    if t >= 25.76 {
+        let a = tw_expo(t, 25.76, 25.98) * fin
+        if a > 0.001 {
+            let sc = 1.0 + 0.08 * (1.0 - tw_expo(t, 25.76, 26.20))
+            let gk = tw_exc(t, 25.76, 26.15) * (0.8 + 0.2 * h) * fin
+            g.push(glow(960.0, 168.0, 640.0, col_arterial(0.16 * gk), col_oxblood(0.0)))
+            g.push(glow(960.0, 168.0, 330.0, col_ember(0.14 * gk), col_ember(0.0)))
+            g.push(glow(960.0, 168.0, 290.0, col_bone(0.07 * gk), col_bone(0.0)))
+            let n = anton(960.0, 224.0, "RENDERED BY BLOOD.", 168.0, col_arterial(1.0), .Center, a)
+            g.push(pop(n, 960.0, 224.0 - 70.0, sc, 0.0, 0.0))
+        }
+    }
+
+    // ---- caption "This film is a Blood program." (27.60 -> 29.44)
+    if t >= 27.60 {
+        let ca = fade_io(t, 27.60, 0.55, 29.44, 0.30) * fin
+        if ca > 0.001 {
+            let rise = 16.0 * (1.0 - tw_exc(t, 27.60, 28.30))
+            g.push(caption_line(960.0, 286.0, "This film is a Blood program.", 40.0, col_bone(1.0), ca, rise))
+        }
+    }
+
+    // ---- stats strip (29.44) + typewriter command (30.36)
+    if t >= 29.44 {
+        let a = tw_expo(t, 29.44, 29.78) * fin
+        if a > 0.001 {
+            let rise = 14.0 * (1.0 - tw_expo(t, 29.44, 29.95))
+            let hw = 590.0 * tw_expo(t, 29.44, 30.0)
+            g.push(bframes.scene.line(960.0 - hw, 476.0, 960.0 + hw, 476.0, 1.5, col_ash(0.9)))
+            g.push(bframes.scene.line(960.0 - hw, 606.0, 960.0 + hw, 606.0, 1.5, col_ash(0.9)))
+            g.push(caps(960.0, 560.0 + rise, "one command  ·  1920x1080  ·  30 fps  ·  1380 frames", 34.0, col_bone(1.0), .Center, 0.10, a))
+        }
+        if t >= 30.36 {
+            let cmd = "$ bframes render launch.main out/launch.mp4"
+            let n_all = cmd.len()
+            let p = sat((t - 30.36) / 0.55)
+            let n = (p * n_all.to_f64()).to_i64().to_u64()
+            let shown = if n >= n_all { cmd } else { cmd[0..n] }
+            let cw = 0.6 * 28.0
+            let x0 = 960.0 - (n_all.to_f64() * cw) * 0.5
+            if n > 0 {
+                g.push(left(x0, 676.0, shown, F_MONO, 28.0, col_mist(1.0), 0.95 * fin))
+            }
+            let blink = p < 1.0 || frac((t - 30.36) * 2.2) < 0.55
+            if blink {
+                g.push(bframes.scene.rect(x0 + n.to_f64() * cw + 3.0, 651.0, 13.0, 31.0, col_arterial(0.9 * fin)))
+            }
+        }
+    }
+
+    // chrome
+    g.push(chrome(frame, "03 / THE PROOF", tw_exc(t, 21.30, 21.80) * 0.92 * fin))
+    bframes.scene.group(g)
+}
+
+
+// ============================================================================
+// ACT IV — THE HAND (31.28 - 46.00 s, beats 34-50, frames 938-1380)
+// ============================================================================
+
+// one end-card item: rise + fade (EaseOutExpo fade, EaseOutBack rise with a slight overshoot)
+fn rise(t: f64, ts: f64) -> (f64, f64) {
+    let a = tw_expo(t, ts, ts + 0.45)
+    let dy = 26.0 * (1.0 - tw_eob(t, ts, ts + 0.62))
+    (a, dy)
+}
+
+fn end_card(t: f64, h: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    if t < 37.72 { return bframes.scene.group(g) }
+    // fade the end card completely out BEFORE the tagline lands, so the two never overlap
+    let k = (1.0 - tw_eio(t, 40.04, 40.42)) * (1.0 - tw_eio(t, 42.32, 43.70))
+    if k <= 0.001 { return bframes.scene.group(g) }
+    let bgk = tw_eio(t, 37.60, 38.70) * k
+
+    // soft oxblood bloom behind the card (skipped once the card is dimmed to a ghost)
+    if bgk > 0.09 {
+        g.push(glow(960.0, 420.0, 820.0, col_oxblood(0.66 * bgk), col_oxblood(0.0)))
+        g.push(glow(960.0, 420.0, 430.0, col_blood(0.20 * bgk), col_oxblood(0.0)))
+    }
+
+    // --- kicker
+    {
+        let r = rise(t, 37.72)
+        let a = r.0 * k
+        let dy = r.1
+        if a > 0.001 {
+            g.push(caps(960.0, 150.0 + dy, "LAUNCHING TOGETHER", 24.0, col_mist(1.0), .Center, 0.32, a))
+            let rw = 64.0 * tw_expo(t, 37.80, 38.40)
+            if rw > 0.5 {
+                g.push(bframes.scene.line(960.0 - 196.0 - rw, 142.0 + dy, 960.0 - 196.0, 142.0 + dy, 1.5, col_ash(0.9)).opacity(a))
+                g.push(bframes.scene.line(960.0 + 196.0, 142.0 + dy, 960.0 + 196.0 + rw, 142.0 + dy, 1.5, col_ash(0.9)).opacity(a))
+            }
+        }
+    }
+
+    // --- hero: the Drop as the seal + the bframes wordmark
+    {
+        let r = rise(t, 37.86)
+        let a = r.0 * k
+        let dy = r.1
+        if a > 0.001 {
+            g.push(drop(501.0, 372.0 + dy, 38.0, h, 1.05).opacity(a))
+            g.push(txt(575.0, 430.0 + dy, "bframes", F_BRAND, 210.0, col_bone(1.0), .Left, 0.0, a))
+        }
+        let r2 = rise(t, 38.04)
+        if r2.0 * k > 0.001 {
+            g.push(txt(960.0, 504.0 + r2.1, "fframes, but in Blood.", F_ITAL, 34.0, col_mist(1.0), .Center, 0.0, r2.0 * k))
+        }
+        let r3 = rise(t, 38.12)
+        if r3.0 * k > 0.001 {
+            let path = if SELF_URL.len() > 0 { SELF_URL } else { "~/Code/bframes" }
+            g.push(txt(960.0, 548.0 + r3.1, path, F_MONO, 26.0, col_mist(1.0), .Center, 0.0, 0.72 * r3.0 * k))
+        }
+    }
+
+    // --- divider hairline growing from the centre
+    {
+        let a = tw_expo(t, 38.20, 38.65) * k
+        let hw = 600.0 * tw_expo(t, 38.20, 38.90)
+        if a > 0.001 {
+            g.push(bframes.scene.line(960.0 - hw, 612.0, 960.0 + hw, 612.0, 1.5, col_ash(0.9)).opacity(a))
+            let da = tw_expo(t, 38.50, 38.85) * k
+            if da > 0.001 {
+                g.push(glow(960.0, 612.0, 26.0, col_ember(0.55 * da), col_ember(0.0)))
+                g.push(bframes.scene.circle(960.0, 612.0, 4.5, col_ember(da)))
+            }
+        }
+    }
+
+    // --- partner block
+    {
+        let r = rise(t, 38.34)
+        let a = r.0 * k
+        if a > 0.001 {
+            g.push(txt(960.0, 764.0 + r.1, PARTNER_NAME, F_BRAND, 170.0, col_bone(1.0), .Center, 0.0, a))
+        }
+        let r2 = rise(t, 38.44)
+        if r2.0 * k > 0.001 {
+            g.push(txt(960.0, 856.0 + r2.1, PARTNER_LINE, F_BRAND, 88.0, col_bone(0.95), .Center, 0.0 - 0.02 * 88.0, r2.0 * k))
+        }
+        let r3 = rise(t, 38.54)
+        let a3 = r3.0 * k
+        if a3 > 0.001 {
+            let sub = txt(960.0, 916.0 + r3.1, PARTNER_SUB, F_ITAL, 30.0, col_mist(1.0), .Center, 1.4, r3.0 * k)
+            g.push(sub)
+            // underline growing under the sub line
+            let hw = 540.0 * tw_expo(t, 38.62, 39.12)
+            if hw > 0.5 {
+                g.push(bframes.scene.line(960.0 - hw, 928.0 + r3.1, 960.0 + hw, 928.0 + r3.1, 2.0, col_mist(0.55)).opacity(1.0 * k))
+            }
+            if PARTNER_URL.len() > 0 {
+                g.push(txt(960.0, 962.0 + r3.1, PARTNER_URL, F_MONO, 24.0, col_mist(1.0), .Center, 0.0, 0.7 * r3.0 * k))
+            }
+        }
+    }
+
+    // --- bottom line
+    {
+        let r = rise(t, 38.72)
+        let a = r.0 * k
+        if a > 0.001 {
+            g.push(caps(960.0, 990.0 + r.1, "· BOTH REPOS OUT NOW ·", 26.0, col_bone(1.0), .Center, 0.30, 0.86 * a))
+        }
+    }
+    bframes.scene.group(g)
+}
+
+fn act4(t: f64, frame: u64) -> bframes.scene.Node {
+    let h = hb(t)
+    let g: Vec<bframes.scene.Node> = []
+    g.push(full_rect(col_void(1.0)))
+    g.push(fog_layer(t, 0.5, 3.0))
+
+    // ---------------- section A: the opening (31.28 - 37.72) ----------------
+    let sa = 1.0 - tw_eio(t, 37.05, 37.72)
+    if sa > 0.001 {
+        let sec: Vec<bframes.scene.Node> = []
+        // heavy drips
+        let dxs: [f64] = [150.0, 372.0, 612.0, 1286.0, 1544.0, 1766.0, 858.0]
+        let dwd: [f64] = [5.0, 7.0, 4.0, 6.0, 4.5, 7.0, 3.5]
+        let dln: [f64] = [120.0, 170.0, 90.0, 150.0, 110.0, 180.0, 84.0]
+        let dsp: [f64] = [78.0, 112.0, 64.0, 96.0, 132.0, 70.0, 118.0]
+        let dy0: [f64] = [0.0, 420.0, 760.0, 220.0, 580.0, 900.0, 320.0]
+        let dal: [f64] = [0.42, 0.36, 0.17, 0.20, 0.32, 0.44, 0.15]
+        for i in 0..7 {
+            let total = H + dln[i] + 200.0
+            let y = std.f64.rem_euclid(dy0[i] + dsp[i] * (t - 31.28), total) - dln[i] - 100.0
+            sec.push(drip(dxs[i], y, dln[i], dwd[i], dal[i] * tw_exc(t, 31.28, 31.9)))
+        }
+
+        // ECG behind the drop: full width, spikes pulsing with the heartbeat
+        let fa = tw_eio(t, 31.42, 32.25) * (1.0 - tw_eio(t, 36.45, 37.45))
+        if fa > 0.001 {
+            let xs: [f64] = [404.0, 1516.0]
+            let amp = 0.30 + 0.52 * h
+            sec.push(bframes.scene.line(0.0, 540.0, W, 540.0, 3.0, col_arterial(0.24 * fa)))
+            sec.push(stroke_path(pts_to_cmds(ecg_pts(540.0, W, xs, amp)), col_arterial(0.72 * (0.55 + 0.45 * h) * fa), 3.0))
+        }
+
+        // the Drop, back at centre and larger: r 44 -> 70 by 34.0
+        let da = 1.0 - tw_eio(t, 37.0, 37.72)
+        if da > 0.001 {
+            let swell = 22.0 * std.f64.exp(0.0 - (t - 31.28) / 0.30)
+            let r = 44.0 + 26.0 * tw_exc(t, 31.28, 34.0) + swell
+            sec.push(drop(960.0, 540.0, r, h, 1.0 + 0.5 * std.f64.exp(0.0 - (t - 31.28) / 0.4)).opacity(da))
+        }
+
+        // headline: It's written in Blood.
+        {
+            let hout = tw_eic(t, 36.95, 37.58)
+            let a = tw_expo(t, 31.34, 31.62) * (1.0 - hout)
+            if a > 0.001 {
+                let sc = (1.0 + 0.06 * (1.0 - tw_expo(t, 31.28, 31.72))) * (1.0 + 0.02 * hout)
+                let n = anton(960.0, 292.0, "It's written in Blood.", 170.0, col_bone(1.0), .Center, a)
+                sec.push(pop(n, 960.0, 292.0 - 70.0, sc, 0.0, 0.0 - 26.0 * hout))
+            }
+        }
+        // three mono-italic lines, 0.5 s apart
+        let txts: [str] = ["The rasteriser. The typography. The motion.", "The sound. The video pipeline.", "Every line of it."]
+        let tls: [f64] = [32.20, 32.70, 33.20]
+        let yout = tw_eio(t, 36.40, 37.10)
+        for i in 0..3 {
+            let a = tw_exc(t, tls[i], tls[i] + 0.55) * (1.0 - yout)
+            if a > 0.001 {
+                let rise = 16.0 * (1.0 - tw_exc(t, tls[i], tls[i] + 0.70)) - 20.0 * yout
+                sec.push(caption_line(960.0, 712.0 + 52.0 * i.to_f64(), txts[i], 36.0, col_mist(1.0), a, rise))
+            }
+        }
+        // The whole stack — in Blood. (34.04)
+        {
+            let hout = tw_eic(t, 36.62, 37.25)
+            let a = tw_expo(t, 34.04, 34.30) * (1.0 - hout)
+            if a > 0.001 {
+                let sc = (1.0 + 0.05 * (1.0 - tw_expo(t, 34.04, 34.48))) * (1.0 + 0.02 * hout)
+                let n = anton(960.0, 948.0, "The whole stack — in Blood.", 84.0, col_bone(1.0), .Center, a)
+                sec.push(pop(n, 960.0, 948.0 - 34.0, sc, 0.0, 0.0 - 18.0 * hout))
+            }
+        }
+        g.push(bframes.scene.group(sec).opacity(sa))
+    }
+
+    // ---------------- section B: dual-launch end card (37.72 -) ----------------
+    g.push(end_card(t, h))
+
+    // ---------------- section C: tagline (40.48 - 43.4) ----------------
+    if t >= 40.48 && t < 43.6 {
+        let ta = tw_expo(t, 40.48, 40.80) * (1.0 - tw_eio(t, 42.55, 43.35))
+        if ta > 0.001 {
+            let gk = tw_exc(t, 40.48, 40.95) * (1.0 - tw_eio(t, 42.5, 43.3))
+            g.push(glow(960.0, 505.0, 780.0, col_arterial(0.15 * gk), col_oxblood(0.0)))
+            g.push(glow(960.0, 505.0, 430.0, col_blood(0.24 * gk), col_oxblood(0.0)))
+            let sc = (1.0 + 0.05 * (1.0 - tw_expo(t, 40.48, 40.98))) * (1.0 + 0.012 * tw_eio(t, 41.0, 43.3))
+            let l1 = anton(960.0, 500.0, "Make something", 200.0, col_bone(1.0), .Center, ta)
+            let l2 = anton(960.0, 692.0, "that bleeds.", 200.0, col_arterial(1.0), .Center, ta)
+            g.push(pop(l1, 960.0, 505.0, sc, 0.0, 0.0))
+            g.push(pop(l2, 960.0, 505.0, sc, 0.0, 0.0))
+        }
+    }
+
+    // ---------------- section D: the drop alone, then black ----------------
+    if t >= 42.8 {
+        let da = tw_exc(t, 42.85, 43.60)
+        let r = 40.0 - 38.4 * tw_eio(t, 44.0, 45.35)
+        let gk = 1.15 * (1.0 - tw_eio(t, 44.30, 45.42))
+        g.push(drop(960.0, 540.0, r, h, gk).opacity(da))
+        let ta = fade_io(t, 43.0, 0.35, 44.20, 0.30)
+        if ta > 0.001 {
+            g.push(caps(960.0, 972.0, "bframes · written in Blood", 22.0, col_mist(1.0), .Center, 0.24, 0.92 * ta))
+        }
+    }
+
+    // chrome for the opening of the act
+    g.push(chrome(frame, "04 / THE HAND", tw_exc(t, 31.7, 32.3) * (1.0 - tw_eio(t, 37.0, 37.5)) * 0.92))
+    bframes.scene.group(g)
+}
+
+// ============================================================================
+// global flashes / fades
+// ============================================================================
+
+fn add_flash(mut g: Vec<bframes.scene.Node>, t: f64, t0: f64, dur: f64, peak: f64, edge: f64, col: bframes.color.Color) {
+    if t >= t0 && t < t0 + dur {
+        let u = (t - t0) / dur
+        let a = peak * (1.0 - u) * (1.0 - u)
+        // radial burst: full strength at the centre, `edge` fraction at the frame corners
+        let c0 = bframes.color.with_alpha(col, a)
+        let c1 = bframes.color.with_alpha(col, a * edge)
+        let paint = bframes.canvas.Paint.Radial(bframes.canvas.RadialGrad { cx: 960.0, cy: 520.0, r: 1200.0, from: c0, to: c1 })
+        g.push(bframes.scene.rect(0.0, 0.0, W, H, c0).fill(paint))
+    }
+}
+
+// ============================================================================
+// draw: one frame of the film
+// ============================================================================
+
+fn draw(f: bframes.anim.Frame) -> bframes.scene.Node {
+    let t = f.seconds()
+    let idx = f.index
+    let layers: Vec<bframes.scene.Node> = []
+    if t < 9.2 {
+        layers.push(act1(t, idx))
+    } else if t < 21.16 {
+        layers.push(act2(t, idx))
+    } else if t < 31.28 {
+        layers.push(act3(t, idx))
+    } else {
+        layers.push(act4(t, idx))
+    }
+    // film grain + vignette on top of everything
+    layers.push(grain_layer(idx, 1.0))
+    layers.push(vignette_layer())
+    // impact flashes
+    add_flash(mut layers, t, 9.2, 0.24, 0.24, 0.12, col_arterial(1.0))
+    add_flash(mut layers, t, 14.72, 4.0 / 30.0, 0.62, 0.0, col_bone(1.0))
+    add_flash(mut layers, t, 21.16, 0.34, 0.80, 0.20, col_arterial(1.0))
+    add_flash(mut layers, t, 25.76, 0.24, 0.16, 0.15, col_bone(1.0))
+    add_flash(mut layers, t, 31.28, 0.36, 0.74, 0.20, col_arterial(1.0))
+    // final fade to full black (45.42 -> 45.93)
+    let fo = tw_eio(t, 45.42, 45.93)
+    if fo > 0.0005 {
+        layers.push(full_rect(col_black(fo)))
+    }
+    bframes.scene.group(layers)
+}
+
+fn spec() -> bframes.video.Spec {
+    bframes.video.spec(1920, 1080, 30, 1380)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            bframes.video.run_cli(spec(), ["assets/fonts/anton.bfont", "assets/fonts/openmono-brand.bfont", "assets/fonts/openmono-cond.bfont", "assets/fonts/openmono-kinky.bfont", "assets/fonts/openmono-kinky-italic.bfont"], draw, "launch")?
+            0
+        } catch {
+            std.sys.IoError { .. } => 1
+        }
+    }
+}

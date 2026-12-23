@@ -1,0 +1,12 @@
+# Blood compiler store / build artifacts
+.blood/
+build/
+examples/*/build/
+*.raw
+*.ppm
+
+# scratch / QA renders
+work/
+
+# OS noise
+.DS_Store

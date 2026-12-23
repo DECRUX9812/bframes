@@ -1,0 +1,583 @@
+namespace bframes.fontbake
+
+// Pure-Blood TTF -> .bfont SDF atlas baker for bframes.
+//
+//   bake(path_ttf, path_out, name) -> u64      (glyph count; fails IoError)
+//   bake_report(path_ttf, path_out, name) -> BakeReport
+//   main() -> u8                               (CLI entry: bframes.fontbake.main)
+//
+// The binary format is documented in docs/bfont.md; bframes.text.load reads it.
+// Every glyph is rasterised analytically: TrueType quadratic contours are
+// flattened to segments, then for each SDF grid sample the signed distance to
+// all segments is computed by brute force (Euclidean, positive inside, sign by
+// the nonzero winding rule). No external dependencies, only Blood std.
+//
+// PUBLIC API
+//   pub struct BakeReport { glyphs, skipped_composite, skipped_missing, skipped_invalid,
+//                           sdf_bytes, total_bytes, ascent, descent, line_gap }
+//   pub fn bake(path_ttf: str, path_out: str, name: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError }
+//   pub fn bake_report(path_ttf: str, path_out: str, name: str) -> BakeReport needs { std.sys.Fs } fails { std.sys.IoError }
+//   pub fn sdf_glyph(cp, advance, segs, x0, y0, x1, y1) -> BakedGlyph
+//   pub fn sdf_value(segs: [f64], x: f64, y: f64) -> f64
+//   pub fn main() -> u8
+
+pub const REF_PX: u64 = 48
+pub const PAD_EM: f64 = 0.08
+pub const CLAMP_EM: f64 = 0.25
+pub const FIXED_SCALE: f64 = 1000000.0
+const HEADER_SIZE: u64 = 64
+const RECORD_SIZE: u64 = 48
+const MAX_GRID: f64 = 2048.0
+
+@derive(Copy)
+pub struct BakeReport {
+    pub glyphs: u64
+    pub skipped_composite: u64
+    pub skipped_missing: u64
+    pub skipped_invalid: u64
+    pub sdf_bytes: u64
+    pub total_bytes: u64
+    pub ascent: f64
+    pub descent: f64
+    pub line_gap: f64
+}
+
+pub struct BakedGlyph {
+    pub cp: u64
+    pub advance: f64
+    pub ink_x0: f64
+    pub ink_y0: f64
+    pub ink_x1: f64
+    pub ink_y1: f64
+    pub sdf_x0: f64
+    pub sdf_top: f64
+    pub gw: u64
+    pub gh: u64
+    pub grid: Vec<u8>
+}
+
+// --- signed distance -------------------------------------------------------
+
+// Winding number of `segs` around (x, y) using a ray towards +x (nonzero
+// fill rule: the point is inside when the result is not zero).
+pub fn winding_at(segs: [f64], x: f64, y: f64) -> i64 {
+    let nseg = segs.len() / 4
+    let wn: i64 = 0
+    let s: u64 = 0
+    while s < nseg {
+        let base = s * 4
+        let ax = segs[base]
+        let ay = segs[base + 1]
+        let bx = segs[base + 2]
+        let by = segs[base + 3]
+        let ex = bx - ax
+        let ey = by - ay
+        let wx = x - ax
+        let wy = y - ay
+        let il = ex * wy - ey * wx
+        if ay <= y {
+            if by > y {
+                if il > 0.0 { wn += 1 }
+            }
+        } else {
+            if by <= y {
+                if il < 0.0 { wn -= 1 }
+            }
+        }
+        s += 1
+    }
+    wn
+}
+
+// Distance in em units from (x, y) to the nearest segment in `segs`.
+pub fn min_dist(segs: [f64], x: f64, y: f64) -> f64 {
+    let nseg = segs.len() / 4
+    let min_d2: f64 = 1e30
+    let s: u64 = 0
+    while s < nseg {
+        let base = s * 4
+        let ax = segs[base]
+        let ay = segs[base + 1]
+        let bx = segs[base + 2]
+        let by = segs[base + 3]
+        let ex = bx - ax
+        let ey = by - ay
+        let wx = x - ax
+        let wy = y - ay
+        let l2 = ex * ex + ey * ey
+        let t0 = if l2 > 1e-24 { (wx * ex + wy * ey) / l2 } else { 0.0 }
+        let t = if t0 < 0.0 { 0.0 } else if t0 > 1.0 { 1.0 } else { t0 }
+        let dx = wx - t * ex
+        let dy = wy - t * ey
+        let d2 = dx * dx + dy * dy
+        if d2 < min_d2 { min_d2 = d2 }
+        s += 1
+    }
+    std.f64.sqrt(min_d2)
+}
+
+// Signed distance in em units at (x, y) to the contour segments in `segs`
+// ([ax, ay, bx, by, ...]): positive inside (nonzero winding), negative outside.
+pub fn sdf_value(segs: [f64], x: f64, y: f64) -> f64 {
+    let d = min_dist(segs, x, y)
+    if winding_at(segs, x, y) != 0 { d } else { 0.0 - d }
+}
+
+// Keeps only the parts of `segs` that are on the boundary of the nonzero-wound
+// region (union of overlapping same-winding contours). Interior seams between
+// overlapping contours (accents drawn over a base, c + cedilla) would otherwise
+// pull the distance field towards zero inside a solid glyph. Segments are split
+// at their crossings with other segments, then each piece is tested by sampling
+// the winding just off both sides.
+pub fn exposed_segments(segs: [f64]) -> Vec<f64> {
+    let nseg = segs.len() / 4
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i < nseg {
+        let base = i * 4
+        let ax = segs[base]
+        let ay = segs[base + 1]
+        let bx = segs[base + 2]
+        let by = segs[base + 3]
+        let dx = bx - ax
+        let dy = by - ay
+        let slen = std.f64.sqrt(dx * dx + dy * dy)
+        if slen > 1e-12 {
+            let ts: Vec<f64> = []
+            let j: u64 = 0
+            while j < nseg {
+                if j != i {
+                    let cb = j * 4
+                    let cx = segs[cb]
+                    let cy = segs[cb + 1]
+                    let ex = segs[cb + 2] - cx
+                    let ey = segs[cb + 3] - cy
+                    let den = dx * ey - dy * ex
+                    if den > 1e-14 || den < -1e-14 {
+                        let qx = cx - ax
+                        let qy = cy - ay
+                        let t = (qx * ey - qy * ex) / den
+                        let u = (qx * dy - qy * dx) / den
+                        if t > 1e-9 && t < 1.0 - 1e-9 && u >= -1e-9 && u <= 1.0 + 1e-9 {
+                            ts.push(t)
+                        }
+                    }
+                }
+                j += 1
+            }
+            let ox = (0.0 - dy) / slen * 0.0001
+            let oy = dx / slen * 0.0001
+            let tprev: f64 = 0.0
+            let done: bool = false
+            while !done {
+                let tn: f64 = 1.0
+                let tnext = tn
+                let k: u64 = 0
+                while k < ts.len() {
+                    let v = ts[k]
+                    if v > tprev + 1e-9 && v < tnext - 1e-9 { tnext = v }
+                    k += 1
+                }
+                if tnext > tprev + 1e-9 {
+                    let tm = (tprev + tnext) * 0.5
+                    let mx = ax + dx * tm
+                    let my = ay + dy * tm
+                    let w1 = winding_at(segs, mx + ox, my + oy)
+                    let w2 = winding_at(segs, mx - ox, my - oy)
+                    if w1 == 0 || w2 == 0 {
+                        let px0 = ax + dx * tprev
+                        let py0 = ay + dy * tprev
+                        let px1 = ax + dx * tnext
+                        let py1 = ay + dy * tnext
+                        let sx = px1 - px0
+                        let sy = py1 - py0
+                        if sx * sx + sy * sy > 1e-18 {
+                            out.push(px0)
+                            out.push(py0)
+                            out.push(px1)
+                            out.push(py1)
+                        }
+                    }
+                }
+                if tnext >= 1.0 - 1e-9 { done = true } else { tprev = tnext }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn empty_glyph(cp: u64, advance: f64) -> BakedGlyph {
+    BakedGlyph {
+        cp: cp,
+        advance: advance,
+        ink_x0: 0.0,
+        ink_y0: 0.0,
+        ink_x1: 0.0,
+        ink_y1: 0.0,
+        sdf_x0: 0.0,
+        sdf_top: 0.0,
+        gw: 0,
+        gh: 0,
+        grid: [],
+    }
+}
+
+pub fn sdf_glyph(cp: u64, advance: f64, segs: [f64], x0: f64, y0: f64, x1: f64, y1: f64) -> BakedGlyph {
+    let nseg = segs.len() / 4
+    if nseg == 0 || !(x1 > x0) || !(y1 > y0) { return empty_glyph(cp, advance) }
+    let ref_f = REF_PX.to_f64()
+    let inv_ref = 1.0 / ref_f
+    let sx0 = x0 - PAD_EM
+    let stop = y1 + PAD_EM
+    let w_em = (x1 - x0) + 2.0 * PAD_EM
+    let h_em = (y1 - y0) + 2.0 * PAD_EM
+    let gwf = std.f64.ceil(w_em * ref_f - 1e-9)
+    let ghf = std.f64.ceil(h_em * ref_f - 1e-9)
+    if !(gwf >= 1.0) || !(ghf >= 1.0) || gwf > MAX_GRID || ghf > MAX_GRID {
+        return empty_glyph(cp, advance)
+    }
+    let gw = gwf.to_u64()
+    let gh = ghf.to_u64()
+    let exposed = exposed_segments(segs)
+    let dist_segs: [f64] = if exposed.len() >= 4 { exposed.view_of() } else { segs }
+    let grid = Vec.with_capacity<u8>(gw * gh)
+    let qscale = 127.0 / CLAMP_EM
+    let j: u64 = 0
+    while j < gh {
+        let y = stop - (j.to_f64() + 0.5) * inv_ref
+        let i: u64 = 0
+        while i < gw {
+            let x = sx0 + (i.to_f64() + 0.5) * inv_ref
+            let dd = min_dist(dist_segs, x, y)
+            let sd = if winding_at(segs, x, y) != 0 { dd } else { 0.0 - dd }
+            let cc = std.f64.clamp(sd, 0.0 - CLAMP_EM, CLAMP_EM)
+            let qf = std.f64.round(128.0 + cc * qscale)
+            let qi: u64 = if qf <= 0.0 { 0 } else if qf >= 255.0 { 255 } else { qf.to_u64() }
+            grid.push(qi.to_u8())
+            i += 1
+        }
+        j += 1
+    }
+    BakedGlyph {
+        cp: cp,
+        advance: advance,
+        ink_x0: x0,
+        ink_y0: y0,
+        ink_x1: x1,
+        ink_y1: y1,
+        sdf_x0: sx0,
+        sdf_top: stop,
+        gw: gw,
+        gh: gh,
+        grid: grid,
+    }
+}
+
+// --- codepoint set ---------------------------------------------------------
+
+pub fn wanted_codepoints() -> Vec<u64> {
+    let cps: Vec<u64> = []
+    for cp in 32..=126 { cps.push(cp) }
+    for cp in 161..=255 { cps.push(cp) }
+    // typographic extras (Latin-1 above already has degree, multiply, pound,
+    // copyright, registered and middot)
+    for cp in 0x2010..=0x2015 { cps.push(cp) }
+    cps.push(0x2018)
+    cps.push(0x2019)
+    cps.push(0x201A)
+    cps.push(0x201C)
+    cps.push(0x201D)
+    cps.push(0x201E)
+    cps.push(0x2022)
+    cps.push(0x2026)
+    cps.push(0x2030)
+    cps.push(0x2039)
+    cps.push(0x203A)
+    cps.push(0x20AC)
+    cps.push(0x2122)
+    cps.push(0x2190)
+    cps.push(0x2191)
+    cps.push(0x2192)
+    cps.push(0x2193)
+    cps
+}
+
+// --- fixed point helpers ---------------------------------------------------
+
+priv fn fixed(v: f64) -> i64 {
+    let x = std.f64.round(v * FIXED_SCALE)
+    if x > 2000000000.0 { 2000000000 } else if x < -2000000000.0 { -2000000000 } else if std.f64.is_nan(x) { 0 } else { x.to_i64() }
+}
+
+priv fn push_i32_le(mut b: std.bytes.Bytes, v: i64) {
+    let low = v & 0xFFFFFFFF
+    b.push_u32_le(low.to_u32())
+}
+
+priv fn push_u32_le_safe(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u32_le((v & 0xFFFFFFFF).to_u32())
+}
+
+// --- baking ----------------------------------------------------------------
+
+pub fn bake_report(path_ttf: str, path_out: str, name: str) -> BakeReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path_ttf)?
+    let d = raw.view_of()
+    let info = bframes.fontbake_ttf.parse_tables(d)
+    if !info.ok {
+        fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path_ttf.clone() }
+    }
+
+    let glyphs: Vec<BakedGlyph> = []
+    let skipped_composite: u64 = 0
+    let skipped_missing: u64 = 0
+    let skipped_invalid: u64 = 0
+    let has_fallback: u64 = 0
+    let cps = wanted_codepoints()
+    for ci in 0..cps.len() {
+        let cp = cps[ci]
+        let gid_opt = bframes.fontbake_ttf.cmap_lookup(d, info, cp)
+        if gid_opt is .Some(gid) {
+            let adv = bframes.fontbake_ttf.advance_em(d, info, gid)
+            let o = bframes.fontbake_ttf.glyph_outline(d, info, gid)
+            if o.composite {
+                skipped_composite += 1
+            } else if !o.valid {
+                skipped_invalid += 1
+            } else if o.empty {
+                glyphs.push(empty_glyph(cp, adv))
+                if cp == 63 { has_fallback = 1 }
+            } else {
+                let bg = sdf_glyph(cp, adv, o.segs.view_of(), o.x0, o.y0, o.x1, o.y1)
+                glyphs.push(bg)
+                if cp == 63 { has_fallback = 1 }
+            }
+        } else {
+            skipped_missing += 1
+        }
+    }
+
+    if glyphs.len() == 0 {
+        fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path_ttf.clone() }
+    }
+
+    let n = glyphs.len()
+    let data_start = HEADER_SIZE + n * RECORD_SIZE
+    let sdf_bytes: u64 = 0
+    for g in glyphs {
+        sdf_bytes += g.gw * g.gh
+    }
+    let name_len = name.len()
+    let name_off = data_start + sdf_bytes
+    let total_bytes = name_off + name_len
+
+    let out = std.bytes.Bytes.with_capacity(total_bytes)
+    let magic: [u8] = [0x42, 0x46, 0x4F, 0x4E, 0x54, 0x31, 0x00, 0x00]
+    out.push_bytes(magic)
+    push_u32_le_safe(mut out, 1)
+    push_u32_le_safe(mut out, HEADER_SIZE)
+    push_u32_le_safe(mut out, n)
+    push_u32_le_safe(mut out, REF_PX)
+    push_i32_le(mut out, fixed(CLAMP_EM))
+    push_i32_le(mut out, fixed(info.ascent))
+    push_i32_le(mut out, fixed(info.descent))
+    push_i32_le(mut out, fixed(info.line_gap))
+    push_u32_le_safe(mut out, if has_fallback != 0 { 63 } else { 0 })
+    push_u32_le_safe(mut out, RECORD_SIZE)
+    push_u32_le_safe(mut out, data_start)
+    push_u32_le_safe(mut out, total_bytes)
+    push_u32_le_safe(mut out, name_off)
+    push_u32_le_safe(mut out, name_len)
+
+    let off: u64 = 0
+    for g in glyphs {
+        push_u32_le_safe(mut out, g.cp)
+        push_i32_le(mut out, fixed(g.advance))
+        push_i32_le(mut out, fixed(g.ink_x0))
+        push_i32_le(mut out, fixed(g.ink_y0))
+        push_i32_le(mut out, fixed(g.ink_x1))
+        push_i32_le(mut out, fixed(g.ink_y1))
+        push_i32_le(mut out, fixed(g.sdf_x0))
+        push_i32_le(mut out, fixed(g.sdf_top))
+        push_u32_le_safe(mut out, g.gw)
+        push_u32_le_safe(mut out, g.gh)
+        push_u32_le_safe(mut out, off)
+        push_u32_le_safe(mut out, 0)
+        off += g.gw * g.gh
+    }
+    for g in glyphs {
+        out.push_bytes(g.grid.view_of())
+    }
+    out.push_str(name)
+    if out.len() != total_bytes {
+        fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path_out.clone() }
+    }
+    std.sys.Fs.write(path_out, out.into_vec())?
+
+    BakeReport {
+        glyphs: n,
+        skipped_composite: skipped_composite,
+        skipped_missing: skipped_missing,
+        skipped_invalid: skipped_invalid,
+        sdf_bytes: sdf_bytes,
+        total_bytes: total_bytes,
+        ascent: info.ascent,
+        descent: info.descent,
+        line_gap: info.line_gap,
+    }
+}
+
+pub fn bake(path_ttf: str, path_out: str, name: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rep = bake_report(path_ttf, path_out, name)?
+    rep.glyphs
+}
+
+// --- CLI -------------------------------------------------------------------
+
+const USAGE_TEXT: str = "fontbake - bake TrueType fonts into bframes .bfont SDF atlases\nusage:\n  fontbake <input.ttf> <output.bfont> [name]\n  fontbake --all [fonts_dir]\n  fontbake --help\n"
+
+priv fn write_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(USAGE_TEXT)?
+}
+
+priv fn substr(s: str, from: u64, to: u64) -> str {
+    if from >= to || to > s.len() { return "" }
+    let b = std.bytes.Bytes.with_capacity(to - from)
+    let i: u64 = from
+    while i < to {
+        b.push_byte(s.byte(i))
+        i += 1
+    }
+    b.into_str() ?? ""
+}
+
+priv fn basename_no_ext(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if path.byte(i) == '/' { start = i + 1 }
+        i += 1
+    }
+    let end = n
+    if end >= start + 6 && path.byte(end - 6) == '.' && path.byte(end - 5) == 'b' && path.byte(end - 4) == 'f' && path.byte(end - 3) == 'o' && path.byte(end - 2) == 'n' && path.byte(end - 1) == 't' {
+        end = end - 6
+    }
+    if end <= start { path.clone() } else { substr(path, start, end) }
+}
+
+priv fn bake_one(ttf: str, out: str, name: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let t0 = std.sys.Clock.now()
+    let rep = bake_report(ttf, out, name)?
+    let t1 = std.sys.Clock.now()
+    let ms = (t1 - t0) / 1000000
+    let msg = "fontbake: $ttf -> $out: ${rep.glyphs} glyphs (${rep.skipped_composite} composite skipped, ${rep.skipped_missing} missing, ${rep.skipped_invalid} invalid), ${rep.sdf_bytes} SDF bytes, ${rep.total_bytes} bytes total, ${ms} ms\n"
+    std.sys.Stdio.write_out(msg)?
+    rep.glyphs
+}
+
+fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let args: Vec<str> = []
+    let argc: u64 = 0
+    loop {
+        match std.sys.Env.arg(argc) {
+            .Some(v) => { args.push(v); argc += 1 }
+            .None => { break }
+        }
+    }
+    if args.len() == 0 {
+        write_usage()?
+        return 2
+    }
+    let first = args[0]
+    if first == "--help" || first == "-h" {
+        write_usage()?
+        return 0
+    }
+    if first == "--all" {
+        let dir: str = if args.len() >= 2 { args[1].clone() } else { "assets/fonts".clone() }
+        let _ = bake_one("${dir}/anton.ttf", "${dir}/anton.bfont", "anton")?
+        let _ = bake_one("${dir}/openmono-kinky-400.ttf", "${dir}/openmono-kinky.bfont", "openmono-kinky")?
+        let _ = bake_one("${dir}/openmono-kinky-400i.ttf", "${dir}/openmono-kinky-italic.bfont", "openmono-kinky-italic")?
+        let _ = bake_one("${dir}/openmono-cond-500.ttf", "${dir}/openmono-cond.bfont", "openmono-cond")?
+        let _ = bake_one("${dir}/openmono-brand-700.ttf", "${dir}/openmono-brand.bfont", "openmono-brand")?
+        return 0
+    }
+    if args.len() < 2 || args.len() > 3 {
+        write_usage()?
+        return 2
+    }
+    let ttf = args[0]
+    let out = args[1]
+    let name: str = if args.len() == 3 { args[2].clone() } else { basename_no_ext(out) }
+    let _ = bake_one(ttf, out, name)?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        try { run()? } catch { std.sys.IoError { kind: _, path: p } => { std.sys.Stdio.eprintln("fontbake: cannot process $p"); 1 } }
+    }
+}
+
+// --- tests -----------------------------------------------------------------
+
+test "fontbake sdf square" {
+    // unit square [0,1]^2, segments clockwise or counter-clockwise
+    let segs: [f64] = [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0]
+    let inside = sdf_value(segs, 0.5, 0.5)
+    assert inside > 0.49 && inside < 0.51
+    let on_edge = sdf_value(segs, 0.0, 0.5)
+    assert on_edge > -0.01 && on_edge < 0.01
+    let outside = sdf_value(segs, -0.2, 0.5)
+    assert outside > -0.21 && outside < -0.19
+    let corner = sdf_value(segs, 1.1, 1.1)
+    let expect = 0.0 - std.f64.sqrt(0.02)
+    assert corner > expect - 0.001 && corner < expect + 0.001
+    // hole (opposite winding) makes the centre outside
+    let holed: [f64] = [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.3, 0.3, 0.3, 0.7, 0.3, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.3, 0.7, 0.3, 0.3, 0.3]
+    let centre = sdf_value(holed, 0.5, 0.5)
+    assert centre < -0.15
+    let rim = sdf_value(holed, 0.15, 0.5)
+    assert rim > 0.1
+}
+
+test "fontbake sdf glyph grid" {
+    let segs: [f64] = [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0]
+    let g = sdf_glyph(65, 0.6, segs, 0.0, 0.0, 1.0, 1.0)
+    assert g.gw > 0 && g.gh > 0
+    assert g.grid.len() == g.gw * g.gh
+    // the middle sample is deep inside: quantised high
+    let mid = (g.gh / 2) * g.gw + g.gw / 2
+    assert g.grid[mid] > 200
+    // the border sample is outside (padding): quantised low
+    assert g.grid[0] < 100
+    // empty outline gives an empty glyph, no trap
+    let e = sdf_glyph(32, 0.3, [], 0.0, 0.0, 0.0, 0.0)
+    assert e.gw == 0 && e.gh == 0 && e.grid.len() == 0
+}
+
+test "fontbake overlapping contours" {
+    // union of [0,1]^2 and [0.5,1.5]x[0,1] (same winding) -> rectangle [0,1.5]x[0,1]
+    let segs: [f64] = [
+        0.0, 0.0, 1.0, 0.0,
+        1.0, 0.0, 1.0, 1.0,
+        1.0, 1.0, 0.0, 1.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.5, 0.0, 1.5, 0.0,
+        1.5, 0.0, 1.5, 1.0,
+        1.5, 1.0, 0.5, 1.0,
+        0.5, 1.0, 0.5, 0.0,
+    ]
+    let exp = exposed_segments(segs)
+    assert exp.len() >= 4
+    // nearest union boundary from the overlap centre is y=0 or y=1 (0.5), not
+    // the hidden seam at x=1.0 (0.3)
+    let d = min_dist(exp.view_of(), 0.7, 0.5)
+    assert d > 0.49 && d < 0.51
+    // point inside the union is positive wound
+    assert winding_at(segs, 0.7, 0.5) == 2
+    assert winding_at(segs, 0.3, 0.5) == 1
+    assert winding_at(segs, 2.0, 0.5) == 0
+}

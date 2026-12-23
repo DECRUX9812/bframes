@@ -1,0 +1,924 @@
+namespace bframes.cli
+
+// ============================================================================
+// bframes.cli — the `bframes` command. Pure Blood + the system `ffmpeg`.
+//
+// PUBLIC API
+//   main() -> u8                  package entry (`bframes.cli.main`)
+//   dispatch(args: [str]) -> u8   command dispatcher without touching Env:
+//                                 args[0] is the command, returns the exit code
+//                                 (0 ok, 1 error). needs { Fs, Stdio, Process, Clock, Env }
+//   version() -> str              "0.1.0" (keep in sync with package.blood)
+//   banner() -> str               the figlet-style banner (plain text, no ANSI)
+//   help_text() -> str            banner + version + commands + workflow + docs
+//   info_text() -> str            the same text as help_text() (`bframes info`)
+//   encode_usage() -> str         usage block for `bframes encode`
+//   render_usage() -> str         usage block for `bframes render`
+//   ppm2png_usage() -> str        usage block for `bframes ppm2png`
+//   fmt_secs(ms) -> str           "1.23 s"
+//   fmt_rate(frames, ms) -> str   "124.5" (frames per second, one decimal)
+//   fmt_mb(bytes) -> str          "12.3 MB" (MiB, one decimal; KB below 1 MiB)
+//   entry_name(entry) -> str      module segment an entry builds to (`a.b.hello.main` -> `hello`)
+//
+// COMMANDS
+//   help | info | version
+//   encode <in.raw> <out.mp4> --width W --height H --fps F [--audio a.wav] [--crf 18] [--preset medium]
+//   render <entry> [out.mp4] [--workers N] [--audio a.wav] [--crf 18] [--preset medium]
+//          [--keep] [--skip-build] [--name NAME]
+//   render-parallel <entry> [out.mp4] ...   same as render with default --workers 4
+//   ppm2png <in.ppm> [out.png] [--scale N]  P6 PPM still -> PNG (bframes.tools.ppm2png)
+//
+// `render` is the one-command pipeline: build the entry with bloodw
+// (`bloodw build -o build/<name> <entry>`), ask the built binary for `info`,
+// split the frames over N workers (each runs `<bin> raw <chunk> <start> <count>`
+// in parallel through std.sys.run_batch), concatenate the chunks in Blood,
+// encode with ffmpeg through bframes.video.encode_mp4, clean up and report
+// timings/fps. Bad arguments print usage and return 1; nothing traps.
+// ============================================================================
+
+pub fn version() -> str { "0.1.0" }
+
+pub fn banner() -> str {
+    "  ██████╗ ███████╗██████╗  █████╗ ███╗   ███╗███████╗███████╗\n  ██╔══██╗██╔════╝██╔══██╗██╔══██╗████╗ ████║██╔════╝██╔════╝\n  ██████╔╝█████╗  ██████╔╝███████║██╔████╔██║█████╗  ███████╗\n  ██╔══██╗██╔══╝  ██╔══██╗██╔══██║██║╚██╔╝██║██╔══╝  ╚════██║\n  ██████╔╝██║     ██████╔╝██║  ██║██║ ╚═╝ ██║███████╗███████║\n  ╚═════╝ ╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝╚══════╝\n"
+}
+
+pub fn help_text() -> str {
+    "${banner()}\n  fframes, in Blood  ·  bframes ${version()}\n  programmatic video in the Blood language: Frame -> scene.Node tree -> software rasteriser -> raw RGB24 -> ffmpeg\n\nUSAGE\n  bframes <command>            (no command prints this help)\n\nCOMMANDS\n  help, -h, --help             show this help\n  info                         show this help and version info (same text as help)\n  version, -V, --version       print \"bframes ${version()}\"\n  encode <in.raw> <out.mp4> --width W --height H --fps F\n         [--audio a.wav] [--crf 18] [--preset medium]\n                               encode raw RGB24 frames to H.264 MP4 with ffmpeg\n  render <entry> [out.mp4] [--workers N] [--audio a.wav] [--crf 18]\n         [--preset medium] [--keep] [--skip-build] [--name NAME]\n                               build + parallel render + encode one video entry end to end\n  render-parallel <entry> [out.mp4] ...\n                               same as render, defaulting to --workers 4\n  ppm2png <in.ppm> [out.png] [--scale N]\n                               convert a P6 PPM still to PNG (pure Blood, no external deps)\n\nHOW A VIDEO RENDERS\n  A video is a Blood module whose draw(f: anim.Frame) returns a scene.Node tree.\n  For every frame bframes clears the RGB24 canvas to black, rasterises the tree and\n  streams the raw bytes to a file (no header: width*height*3 bytes per frame).\n  ffmpeg is the only external program bframes runs. Each video's `main` forwards to\n  the frame loop, so the built binary IS the frame renderer:\n\n      pub fn main() -> u8 {\n          provide { std.sys.Host } {\n              try {\n                  bframes.video.run_cli(SPEC, [\"assets/fonts/anton.bfont\"], draw, \"hello\")?\n                  0\n              } catch { std.sys.IoError { .. } => 1 }\n          }\n      }\n\n      build/hello info                         -> \"<width> <height> <fps> <frames>\"\n      build/hello raw  work/clip.raw           -> every frame, raw RGB24\n      build/hello raw  work/chunk.raw 300 150  -> frames [300, 450), raw RGB24\n      build/hello still 42 out/f42.ppm         -> one frame as a binary PPM (P6)\n\nWORKFLOW (from the repo root; pure Blood + the system ffmpeg)\n  0. build this CLI once:  ~/.local/bin/bloodw build -o build/bframes bframes.cli.main\n     or run it directly:   ~/.local/bin/bloodw run bframes.cli.main -- <command> ...\n  1. one command:\n       build/bframes render bframes.examples.hello.main out/hello.mp4 --workers 4 --audio mix.wav\n       builds build/hello with bloodw, renders the frames in parallel chunks, concatenates\n       the raw stream in Blood, encodes with ffmpeg, cleans up and reports timings and fps\n  2. step by step:\n       ~/.local/bin/bloodw build -o build/hello bframes.examples.hello.main\n       build/hello info\n       build/hello still 42 out/f42.ppm\n       build/bframes ppm2png out/f42.ppm out/f42.png\n       build/hello raw work/hello.raw\n       build/hello raw work/chunk.raw 300 150\n       build/bframes encode work/hello.raw out/hello.mp4 --width 1280 --height 720 --fps 30 [--audio mix.wav]\n\nFILES\n  bframes/video.blood    frame loop, per-video CLI (run_cli), ffmpeg encode, chunk plan, concat\n  bframes/cli.blood      this command (encode / render / render-parallel / ppm2png)\n  tools/ppm2png.blood    pure-Blood PPM -> PNG encoder behind `bframes ppm2png`\n  docs/video.md          pipeline, CLI and tools reference\n  docs/bfont.md          SDF font format (bframes.text / the font baker)\n  REPORT.md              implementation notes and measurements\n\nLINKS\n  fframes (original, Rust)  https://github.com/dmtrKovalenko/fframes\n  Pi Roam                   https://github.com/earendil-works/pi-roam\n"
+}
+
+pub fn ppm2png_usage() -> str {
+    "usage: bframes ppm2png <in.ppm> [out.png] [--scale N]\n  converts a binary PPM (P6, maxval 255) still to PNG (default out: same name with .png)\n  --scale N   nearest-neighbour integer upscale, 1..16 (default 1)\n"
+}
+
+pub fn info_text() -> str { help_text() }
+
+pub fn encode_usage() -> str {
+    "usage: bframes encode <in.raw> <out.mp4> --width W --height H --fps F [--audio a.wav] [--crf 18] [--preset medium]\n"
+}
+
+pub fn render_usage() -> str {
+    "usage: bframes render <entry> [out.mp4] [--workers N] [--audio a.wav] [--crf 18] [--preset medium] [--keep] [--skip-build] [--name NAME]\n  <entry>   dotted video entry, e.g. bframes.examples.hello.main (built to build/<name>)\n"
+}
+
+// ----------------------------------------------------------------------------
+// formatting helpers
+// ----------------------------------------------------------------------------
+
+priv fn pad2(v: u64) -> str {
+    if v < 10 { "0$v" } else { "$v" }
+}
+
+pub fn fmt_secs(ms: u64) -> str {
+    let cs = (ms + 5) / 10
+    "${cs / 100}.${pad2(cs % 100)} s"
+}
+
+pub fn fmt_rate(frames: u64, ms: u64) -> str {
+    if ms == 0 { return "${frames}.0" }
+    let tenths = ((frames.to_f64() * 10000.0) / ms.to_f64() + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10}"
+}
+
+pub fn fmt_mb(bytes: u64) -> str {
+    if bytes < 1048576 {
+        let kt = ((bytes.to_f64() / 1024.0) * 10.0 + 0.5).to_u64()
+        return "${kt / 10}.${kt % 10} KB"
+    }
+    let tenths = ((bytes.to_f64() / 1048576.0) * 10.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+// ----------------------------------------------------------------------------
+// small parsing helpers (never trap)
+// ----------------------------------------------------------------------------
+
+priv fn parse_u64(s: str) -> Option<u64> {
+    let r: Option<u64> = try {
+        let v = std.num.parse_u64(s)?
+        Option.Some(v)
+    } catch {
+        _ => Option.None
+    }
+    r
+}
+
+priv fn exit_code(o: std.sys.Output) -> i64 {
+    match o.status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        _ => 0 - 1,
+    }
+}
+
+priv fn env_args() -> Vec<str> needs { std.sys.Env } {
+    let v: Vec<str> = []
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        v.push(a)
+        i += 1
+    }
+    v
+}
+
+priv fn is_name_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn valid_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 128 { return false }
+    for i in 0..s.len() {
+        if !is_name_char(s.byte(i)) { return false }
+    }
+    true
+}
+
+// Module name an entry builds to: `bframes.examples.hello.main` -> `hello`,
+// `bframes.cli.main` -> `cli`; an entry without a `.main` suffix keeps its last
+// dotted segment (`bframes.examples.hello` -> `hello`).
+pub fn entry_name(entry: str) -> str {
+    let base = if entry.ends_with(".main") && entry.len() > 5 { entry[0..entry.len() - 5] } else { entry }
+    let i = base.len()
+    while i > 0 {
+        i -= 1
+        if base.byte(i) == '.' { return base[i + 1..].clone() }
+    }
+    if base.len() > 0 { return base.clone() }
+    entry.clone()
+}
+
+// Directory part of a path ("" when there is no '/').
+priv fn parent_dir(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { return path[0..i].clone() }
+    }
+    "".clone()
+}
+
+priv fn bloodw_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODW") is .Some(v) {
+        if v.len() > 0 { return v.clone() }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if h.len() > 0 { return "${h}/.local/bin/bloodw" }
+    }
+    "bloodw".clone()
+}
+
+priv fn nonzero_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in s.trim().split(" ") {
+        if t.len() > 0 { out.push(t.clone()) }
+    }
+    out
+}
+
+// Parses the 4 integers printed by `<binary> info`.
+priv fn parse_info(text: str) -> Option<(u64, u64, u64, u64)> {
+    let toks = nonzero_tokens(text)
+    if toks.len() != 4 { return Option.None }
+    let .Some(w) = parse_u64(toks[0]) else { return Option.None }
+    let .Some(h) = parse_u64(toks[1]) else { return Option.None }
+    let .Some(fps) = parse_u64(toks[2]) else { return Option.None }
+    let .Some(frames) = parse_u64(toks[3]) else { return Option.None }
+    Option.Some((w, h, fps, frames))
+}
+
+priv fn show_build_output(o: std.sys.Output) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if o.stdout.len() > 0 { std.sys.Stdio.write_out(o.stdout)? }
+    if o.stderr.len() > 0 { std.sys.Stdio.write_err_bytes(o.stderr)? }
+    return
+}
+
+// ----------------------------------------------------------------------------
+// encode
+// ----------------------------------------------------------------------------
+
+priv fn cmd_encode(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let pos: Vec<str> = []
+    let audio: Option<str> = Option.None
+    let crf: u64 = 18
+    let preset: str = "medium".clone()
+    let width: Option<u64> = Option.None
+    let height: Option<u64> = Option.None
+    let fps: Option<u64> = Option.None
+    let bad: Option<str> = Option.None
+    let help = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            help = true
+            i += 1
+        } else if a == "--width" || a == "-w" {
+            if i + 1 >= args.len() { bad = Option.Some("missing value for $a".clone()); break }
+            if parse_u64(args[i + 1]) is .Some(x) { width = Option.Some(x); i += 2 }
+            else { bad = Option.Some("invalid number '${args[i + 1]}' for $a".clone()); break }
+        } else if a == "--height" {
+            if i + 1 >= args.len() { bad = Option.Some("missing value for $a".clone()); break }
+            if parse_u64(args[i + 1]) is .Some(x) { height = Option.Some(x); i += 2 }
+            else { bad = Option.Some("invalid number '${args[i + 1]}' for $a".clone()); break }
+        } else if a == "--fps" {
+            if i + 1 >= args.len() { bad = Option.Some("missing value for $a".clone()); break }
+            if parse_u64(args[i + 1]) is .Some(x) { fps = Option.Some(x); i += 2 }
+            else { bad = Option.Some("invalid number '${args[i + 1]}' for $a".clone()); break }
+        } else if a == "--crf" {
+            if i + 1 >= args.len() { bad = Option.Some("missing value for $a".clone()); break }
+            if parse_u64(args[i + 1]) is .Some(x) { crf = x; i += 2 }
+            else { bad = Option.Some("invalid number '${args[i + 1]}' for $a".clone()); break }
+            if crf > 51 { bad = Option.Some("--crf must be between 0 and 51 (got ${crf})".clone()); break }
+        } else if a == "--preset" {
+            if i + 1 >= args.len() { bad = Option.Some("missing value for $a".clone()); break }
+            preset = args[i + 1].clone()
+            i += 2
+        } else if a == "--audio" || a == "-a" {
+            if i + 1 >= args.len() { bad = Option.Some("missing value for $a".clone()); break }
+            audio = Option.Some(args[i + 1].clone())
+            i += 2
+        } else if a.starts_with("-") {
+            bad = Option.Some("unknown option '$a'".clone())
+            break
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    if help {
+        std.sys.Stdio.write_out(encode_usage())?
+        return 0
+    }
+    if bad is .Some(msg) {
+        std.sys.Stdio.eprintln("bframes encode: $msg")
+        std.sys.Stdio.eprintln(encode_usage())
+        return 1
+    }
+    if pos.len() != 2 {
+        std.sys.Stdio.eprintln("bframes encode: expected <in.raw> <out.mp4>")
+        std.sys.Stdio.eprintln(encode_usage())
+        return 1
+    }
+    let .Some(w) = width else {
+        std.sys.Stdio.eprintln("bframes encode: --width is required")
+        std.sys.Stdio.eprintln(encode_usage())
+        return 1
+    }
+    let .Some(h) = height else {
+        std.sys.Stdio.eprintln("bframes encode: --height is required")
+        std.sys.Stdio.eprintln(encode_usage())
+        return 1
+    }
+    let .Some(f) = fps else {
+        std.sys.Stdio.eprintln("bframes encode: --fps is required")
+        std.sys.Stdio.eprintln(encode_usage())
+        return 1
+    }
+    if w == 0 || h == 0 || f == 0 {
+        std.sys.Stdio.eprintln("bframes encode: --width, --height and --fps must be > 0")
+        std.sys.Stdio.eprintln(encode_usage())
+        return 1
+    }
+    if preset.len() == 0 {
+        std.sys.Stdio.eprintln("bframes encode: --preset must not be empty")
+        return 1
+    }
+    let raw_path = pos[0].clone()
+    let out_mp4 = pos[1].clone()
+    let .Some(frame_bytes) = bframes.video.raw_frame_size(w, h) else {
+        std.sys.Stdio.eprintln("bframes encode: resolution ${w}x${h} is too large")
+        return 1
+    }
+    if !(std.sys.Fs.exists(raw_path)?) {
+        std.sys.Stdio.eprintln("bframes encode: raw input '$raw_path' does not exist")
+        return 1
+    }
+    let st = std.sys.Fs.stat(raw_path)?
+    if st.len == 0 || st.len % frame_bytes != 0 {
+        std.sys.Stdio.eprintln("bframes encode: '$raw_path' is ${st.len} bytes, not a positive multiple of ${frame_bytes} (${w}x${h} RGB24 frame size)")
+        return 1
+    }
+    let frames = st.len / frame_bytes
+    let parent = parent_dir(out_mp4)
+    if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+    let t0 = std.sys.Clock.now()
+    let ok = try {
+        bframes.video.encode_mp4_with(raw_path, w, h, f, out_mp4, audio, crf, preset)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let t1 = std.sys.Clock.now()
+    if !ok { return 1 }
+    let ms = (t1 - t0) / 1000000
+    let out_bytes = std.sys.Fs.stat(out_mp4)?.len
+    let note = if audio is .Some(ap) { " + audio $ap".clone() } else { "".clone() }
+    std.sys.Stdio.write_out("bframes encode: $raw_path -> $out_mp4\n")?
+    std.sys.Stdio.write_out("  spec    ${w}x${h} @ ${f} fps, ${frames} frames, crf ${crf}, preset ${preset}${note}\n")?
+    std.sys.Stdio.write_out("  time    ${fmt_secs(ms)} (${fmt_rate(frames, ms)} fps encode), ${fmt_mb(out_bytes)} out\n")?
+    0
+}
+
+// ----------------------------------------------------------------------------
+// render (build + parallel chunk render + concat + encode + report)
+// ----------------------------------------------------------------------------
+
+priv fn cmd_render(args: [str], default_workers: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let pos: Vec<str> = []
+    let workers_opt: Option<u64> = Option.None
+    let audio: Option<str> = Option.None
+    let crf: u64 = 18
+    let preset: str = "medium".clone()
+    let name_opt: Option<str> = Option.None
+    let keep = false
+    let skip_build = false
+    let bad: Option<str> = Option.None
+    let help = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            help = true
+            i += 1
+        } else if a == "--workers" || a == "-j" {
+            if i + 1 >= args.len() { bad = Option.Some("missing value for $a".clone()); break }
+            if parse_u64(args[i + 1]) is .Some(x) { workers_opt = Option.Some(x); i += 2 }
+            else { bad = Option.Some("invalid number '${args[i + 1]}' for $a".clone()); break }
+        } else if a == "--audio" || a == "-a" {
+            if i + 1 >= args.len() { bad = Option.Some("missing value for $a".clone()); break }
+            audio = Option.Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--crf" {
+            if i + 1 >= args.len() { bad = Option.Some("missing value for $a".clone()); break }
+            if parse_u64(args[i + 1]) is .Some(x) { crf = x; i += 2 }
+            else { bad = Option.Some("invalid number '${args[i + 1]}' for $a".clone()); break }
+            if crf > 51 { bad = Option.Some("--crf must be between 0 and 51 (got ${crf})".clone()); break }
+        } else if a == "--preset" {
+            if i + 1 >= args.len() { bad = Option.Some("missing value for $a".clone()); break }
+            preset = args[i + 1].clone()
+            i += 2
+        } else if a == "--name" {
+            if i + 1 >= args.len() { bad = Option.Some("missing value for $a".clone()); break }
+            name_opt = Option.Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--keep" || a == "-k" {
+            keep = true
+            i += 1
+        } else if a == "--skip-build" {
+            skip_build = true
+            i += 1
+        } else if a.starts_with("-") {
+            bad = Option.Some("unknown option '$a'".clone())
+            break
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    if help {
+        std.sys.Stdio.write_out(render_usage())?
+        return 0
+    }
+    if bad is .Some(msg) {
+        std.sys.Stdio.eprintln("bframes render: $msg")
+        std.sys.Stdio.eprintln(render_usage())
+        return 1
+    }
+    if pos.len() < 1 || pos.len() > 2 {
+        std.sys.Stdio.eprintln("bframes render: expected <entry> [out.mp4]")
+        std.sys.Stdio.eprintln(render_usage())
+        return 1
+    }
+    let entry = pos[0].clone()
+    let name = if name_opt is .Some(n) { n.clone() } else { entry_name(entry) }
+    if !valid_name(name) {
+        std.sys.Stdio.eprintln("bframes render: '$name' is not a usable binary name (use letters, digits, '_' or '-', or pass --name)")
+        return 1
+    }
+    if crf > 51 {
+        std.sys.Stdio.eprintln("bframes render: --crf must be between 0 and 51 (got ${crf})")
+        return 1
+    }
+    if preset.len() == 0 {
+        std.sys.Stdio.eprintln("bframes render: --preset must not be empty")
+        return 1
+    }
+    let workers = if workers_opt is .Some(n) { n } else { default_workers }
+    if workers == 0 {
+        std.sys.Stdio.eprintln("bframes render: --workers must be >= 1")
+        return 1
+    }
+    let out_mp4 = if pos.len() == 2 { pos[1].clone() } else { "out/${name}.mp4" }
+    if out_mp4 == "" {
+        std.sys.Stdio.eprintln("bframes render: output path must not be empty")
+        return 1
+    }
+    if audio is .Some(ap) {
+        if ap == "" || !(std.sys.Fs.exists(ap)?) {
+            std.sys.Stdio.eprintln("bframes render: audio file '$ap' does not exist")
+            return 1
+        }
+    }
+
+    // --- build -------------------------------------------------------------
+    std.sys.Fs.make_dir_all("build")?
+    std.sys.Fs.make_dir_all("work")?
+    let out_parent = parent_dir(out_mp4)
+    if out_parent.len() > 0 { std.sys.Fs.make_dir_all(out_parent)? }
+    let bin = "build/$name"
+    let build_ms: u64 = 0
+    let built = false
+    if !skip_build {
+        let bw = bloodw_path()
+        std.sys.Stdio.eprintln("bframes render: $bw build -o $bin $entry")
+        let bc = std.sys.command(bw)
+        std.sys.arg(mut bc, "build")
+        std.sys.arg(mut bc, "-o")
+        std.sys.arg(mut bc, bin.clone())
+        std.sys.arg(mut bc, entry.clone())
+        let tb0 = std.sys.Clock.now()
+        let bo = std.sys.Process.run_status(bc)?
+        let tb1 = std.sys.Clock.now()
+        build_ms = (tb1 - tb0) / 1000000
+        show_build_output(bo)?
+        if exit_code(bo) != 0 {
+            std.sys.Stdio.eprintln("bframes render: build failed (exit ${exit_code(bo)})")
+            return 1
+        }
+        built = true
+    }
+    if !(std.sys.Fs.exists(bin)?) {
+        std.sys.Stdio.eprintln("bframes render: binary '$bin' does not exist (build '$entry' first or drop --skip-build)")
+        return 1
+    }
+
+    // --- query info --------------------------------------------------------
+    let ic = std.sys.command(bin)
+    std.sys.arg(mut ic, "info")
+    let io = std.sys.Process.run_status(ic)?
+    if exit_code(io) != 0 {
+        if io.stderr.len() > 0 { std.sys.Stdio.write_err_bytes(io.stderr)? }
+        std.sys.Stdio.eprintln("bframes render: '$bin info' failed (exit ${exit_code(io)})")
+        return 1
+    }
+    let .Some(info) = parse_info(io.stdout) else {
+        std.sys.Stdio.eprintln("bframes render: '$bin info' printed '${io.stdout.trim()}', expected \"<width> <height> <fps> <frames>\"")
+        return 1
+    }
+    let (w, h, fps, frames) = info
+    if w == 0 || h == 0 || fps == 0 || frames == 0 {
+        std.sys.Stdio.eprintln("bframes render: '$bin info' reported an empty spec (${w}x${h} @ ${fps} fps, ${frames} frames)")
+        return 1
+    }
+    let .Some(frame_bytes) = bframes.video.raw_frame_size(w, h) else {
+        std.sys.Stdio.eprintln("bframes render: resolution ${w}x${h} is too large")
+        return 1
+    }
+
+    // --- parallel render ---------------------------------------------------
+    let chunks = bframes.video.plan_chunks(frames, workers)
+    let chunk_paths: Vec<str> = []
+    let cmds: Vec<std.sys.Command> = []
+    for c in chunks {
+        let cp = "work/${name}_chunk${c.index}.raw"
+        chunk_paths.push(cp.clone())
+        let rc = std.sys.command(bin)
+        std.sys.arg(mut rc, "raw")
+        std.sys.arg(mut rc, cp)
+        std.sys.arg(mut rc, "${c.start}")
+        std.sys.arg(mut rc, "${c.count}")
+        cmds.push(rc)
+    }
+    let nworkers = chunks.len()
+    std.sys.Stdio.eprintln("bframes render: ${frames} frames at ${w}x${h} @ ${fps} fps over ${nworkers} worker(s) ...")
+    let tr0 = std.sys.Clock.now()
+    let outs = std.sys.run_batch(cmds, nworkers)?
+    let tr1 = std.sys.Clock.now()
+    let render_ms = (tr1 - tr0) / 1000000
+    let failed = false
+    let chunk_ms = ""
+    let k: u64 = 0
+    while k < outs.len() {
+        if k > 0 { chunk_ms.push("/") }
+        std.text.push_u64(mut chunk_ms, outs[k].elapsed_ms)
+        if exit_code(outs[k]) != 0 {
+            std.sys.Stdio.eprintln("bframes render: worker ${k} failed (exit ${exit_code(outs[k])})")
+            if outs[k].stderr.len() > 0 { std.sys.Stdio.write_err_bytes(outs[k].stderr)? }
+            failed = true
+        }
+        k += 1
+    }
+    if failed {
+        std.sys.Stdio.eprintln("bframes render: partial chunks kept in work/${name}_chunk*.raw")
+        return 1
+    }
+    // Every chunk must have the exact expected byte count.
+    let k2: u64 = 0
+    while k2 < chunk_paths.len() {
+        let expect = chunks[k2].count * frame_bytes
+        let got = if std.sys.Fs.exists(chunk_paths[k2])? { std.sys.Fs.stat(chunk_paths[k2])?.len } else { 0 }
+        if got != expect {
+            std.sys.Stdio.eprintln("bframes render: chunk ${k2} '${chunk_paths[k2]}' is ${got} bytes, expected ${expect}")
+            return 1
+        }
+        k2 += 1
+    }
+
+    // --- concat ------------------------------------------------------------
+    let raw_path = "work/${name}.raw"
+    let tc0 = std.sys.Clock.now()
+    let raw_bytes = bframes.video.concat_files(chunk_paths.view_of(), raw_path)?
+    let tc1 = std.sys.Clock.now()
+    let concat_ms = (tc1 - tc0) / 1000000
+
+    // --- encode ------------------------------------------------------------
+    let te0 = std.sys.Clock.now()
+    let enc_ok = try {
+        bframes.video.encode_mp4_with(raw_path, w, h, fps, out_mp4, audio, crf, preset)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let te1 = std.sys.Clock.now()
+    let encode_ms = (te1 - te0) / 1000000
+    if !enc_ok {
+        std.sys.Stdio.eprintln("bframes render: encode failed; raw frames kept at $raw_path")
+        return 1
+    }
+    let out_bytes = std.sys.Fs.stat(out_mp4)?.len
+
+    // --- clean up ----------------------------------------------------------
+    if !keep {
+        for cp in chunk_paths {
+            if std.sys.Fs.exists(cp)? { std.sys.Fs.remove(cp)? }
+        }
+        if std.sys.Fs.exists(raw_path)? { std.sys.Fs.remove(raw_path)? }
+    }
+
+    // --- report ------------------------------------------------------------
+    let total_ms = build_ms + render_ms + concat_ms + encode_ms
+    let dur_ms = (frames * 1000) / fps
+    let audio_note = if audio is .Some(ap) { " + audio $ap".clone() } else { "".clone() }
+    std.sys.Stdio.write_out("bframes render: $entry -> $out_mp4\n")?
+    if built {
+        std.sys.Stdio.write_out("  build     ${fmt_secs(build_ms)} ($bin)\n")?
+    } else {
+        std.sys.Stdio.write_out("  build     skipped (reusing $bin)\n")?
+    }
+    std.sys.Stdio.write_out("  spec      ${w}x${h} @ ${fps} fps, ${frames} frames (${fmt_secs(dur_ms)})\n")?
+    std.sys.Stdio.write_out("  render    ${fmt_secs(render_ms)} wall, ${fmt_rate(frames, render_ms)} fps, ${nworkers} worker(s); chunk ms: ${chunk_ms}\n")?
+    std.sys.Stdio.write_out("  concat    ${fmt_secs(concat_ms)}, ${fmt_mb(raw_bytes)} raw -> $raw_path\n")?
+    std.sys.Stdio.write_out("  encode    ${fmt_secs(encode_ms)}, ${fmt_rate(frames, encode_ms)} fps, crf ${crf}, preset ${preset}${audio_note}\n")?
+    std.sys.Stdio.write_out("  total     ${fmt_secs(total_ms)}\n")?
+    std.sys.Stdio.write_out("  output    $out_mp4 (${fmt_mb(out_bytes)})\n")?
+    if keep {
+        std.sys.Stdio.write_out("  kept      $raw_path and ${nworkers} chunk file(s) in work/\n")?
+    }
+    0
+}
+
+// ----------------------------------------------------------------------------
+// ppm2png (P6 PPM still -> PNG, pure Blood)
+// ----------------------------------------------------------------------------
+
+priv fn cmd_ppm2png(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let pos: Vec<str> = []
+    let scale: u64 = 1
+    let bad: Option<str> = Option.None
+    let help = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            help = true
+            i += 1
+        } else if a == "--scale" || a == "-s" {
+            if i + 1 >= args.len() { bad = Option.Some("missing value for $a".clone()); break }
+            if parse_u64(args[i + 1]) is .Some(k) {
+                if k < 1 || k > 16 { bad = Option.Some("--scale must be between 1 and 16 (got ${k})".clone()); break }
+                scale = k
+                i += 2
+            } else {
+                bad = Option.Some("invalid --scale '${args[i + 1]}' (expected 1..16)".clone())
+                break
+            }
+        } else if a.starts_with("-") {
+            bad = Option.Some("unknown option '$a'".clone())
+            break
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    if help {
+        std.sys.Stdio.write_out(ppm2png_usage())?
+        return 0
+    }
+    if bad is .Some(msg) {
+        std.sys.Stdio.eprintln("bframes ppm2png: $msg")
+        std.sys.Stdio.eprintln(ppm2png_usage())
+        return 1
+    }
+    if pos.len() < 1 || pos.len() > 2 {
+        std.sys.Stdio.eprintln("bframes ppm2png: expected <in.ppm> [out.png]")
+        std.sys.Stdio.eprintln(ppm2png_usage())
+        return 1
+    }
+    let in_path = pos[0].clone()
+    let out_path = if pos.len() == 2 { pos[1].clone() } else { default_png_path(in_path) }
+    if in_path == "" || out_path == "" {
+        std.sys.Stdio.eprintln("bframes ppm2png: input and output paths must not be empty")
+        return 1
+    }
+    if !(std.sys.Fs.exists(in_path)?) {
+        std.sys.Stdio.eprintln("bframes ppm2png: '$in_path' does not exist")
+        return 1
+    }
+    let data = std.sys.Fs.read(in_path)?
+    let img = try {
+        bframes.tools.ppm2png.parse_ppm(data)?
+    } catch {
+        bframes.tools.ppm2png.PpmError { message } => {
+            std.sys.Stdio.eprintln("bframes ppm2png: $in_path: $message")
+            return 1
+        }
+    }
+    let scaled = bframes.tools.ppm2png.scale_nearest(img, scale)
+    let png = bframes.tools.ppm2png.encode_png(scaled)
+    let parent = parent_dir(out_path)
+    if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.write(out_path, png)?
+    let st = std.sys.Fs.stat(out_path)?
+    std.sys.Stdio.write_out("bframes ppm2png: ${scaled.width}x${scaled.height} (scale ${scale}) -> $out_path (${st.len} bytes)\n")?
+    0
+}
+
+priv fn default_png_path(in_path: str) -> str {
+    if in_path.ends_with(".ppm") && in_path.len() > 4 {
+        return "${in_path[0..in_path.len() - 4]}.png"
+    }
+    "${in_path}.png"
+}
+
+// ----------------------------------------------------------------------------
+// dispatch + main
+// ----------------------------------------------------------------------------
+
+// Runs the CLI for an explicit argument list (args[0] is the command, like
+// Env.arg(0)). Returns the process exit code: 0 ok, 1 error/unknown command.
+pub fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let cmd = if args.len() > 0 { args[0].clone() } else { "".clone() }
+    if cmd == "" || cmd == "help" || cmd == "-h" || cmd == "--help" {
+        try { std.sys.Stdio.write_out(help_text())?; 0 } catch { std.sys.IoError { .. } => 1 }
+    } else if cmd == "info" {
+        try { std.sys.Stdio.write_out(info_text())?; 0 } catch { std.sys.IoError { .. } => 1 }
+    } else if cmd == "version" || cmd == "-V" || cmd == "--version" {
+        try { std.sys.Stdio.write_out("bframes ${version()}\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+    } else if cmd == "encode" {
+        let rc = try { cmd_encode(args)? } catch { std.sys.IoError { .. } => 1 }
+        if rc != 0 { std.sys.Stdio.eprintln("bframes encode: failed") }
+        rc
+    } else if cmd == "ppm2png" {
+        let rc = try { cmd_ppm2png(args)? } catch { std.sys.IoError { .. } => 1 }
+        if rc != 0 { std.sys.Stdio.eprintln("bframes ppm2png: failed") }
+        rc
+    } else if cmd == "render" || cmd == "render-parallel" {
+        let defw = if cmd == "render-parallel" { 4 } else { 1 }
+        let rc = try { cmd_render(args, defw)? } catch { std.sys.IoError { .. } => 1 }
+        if rc != 0 { std.sys.Stdio.eprintln("bframes $cmd: failed") }
+        rc
+    } else {
+        std.sys.Stdio.eprintln("bframes: unknown command '$cmd'")
+        std.sys.Stdio.eprintln("")
+        std.sys.Stdio.eprintln(help_text())
+        1
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    dispatch(env_args())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run()
+    }
+}
+
+// ----------------------------------------------------------------------------
+// tests
+// ----------------------------------------------------------------------------
+
+test "cli version matches package" {
+    assert bframes.cli.version() == "0.1.0"
+    assert bframes.cli.banner().contains("██████╗")
+}
+
+test "cli help text is branded and covers the pipeline" {
+    let h = bframes.cli.help_text()
+    assert h.contains("fframes, in Blood")
+    assert h.contains("bframes 0.1.0")
+    assert h.contains("encode <in.raw> <out.mp4>")
+    assert h.contains("render <entry>")
+    assert h.contains("render-parallel")
+    assert h.contains("raw  work/clip.raw")
+    assert h.contains("still 42 out/f42.ppm")
+    assert h.contains("ppm2png <in.ppm> [out.png]")
+    assert h.contains("render-parallel")
+    assert h.contains("docs/video.md")
+    assert h.contains("bframes.video.run_cli")
+    assert bframes.cli.info_text() == h
+}
+
+test "cli entry name derivation" {
+    assert bframes.cli.entry_name("bframes.examples.hello.main") == "hello"
+    assert bframes.cli.entry_name("bframes.cli.main") == "cli"
+    assert bframes.cli.entry_name("bframes.examples.video_check.main") == "video_check"
+    assert bframes.cli.entry_name("bframes.examples.hello") == "hello"
+    assert bframes.cli.entry_name("main") == "main"
+    assert bframes.cli.entry_name(".main") == "main"
+}
+
+test "cli format helpers" {
+    assert bframes.cli.fmt_secs(0) == "0.00 s"
+    assert bframes.cli.fmt_secs(1234) == "1.23 s"
+    assert bframes.cli.fmt_secs(999) == "1.00 s"
+    assert bframes.cli.fmt_mb(0) == "0.0 KB"
+    assert bframes.cli.fmt_mb(6216) == "6.1 KB"
+    assert bframes.cli.fmt_mb(1572864) == "1.5 MB"
+    assert bframes.cli.fmt_rate(300, 2000) == "150.0"
+    assert bframes.cli.fmt_rate(1, 0) == "1.0"
+    assert bframes.cli.fmt_rate(0, 1000) == "0.0"
+}
+
+test "cli commands: info, help, version, unknown" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
+        assert bframes.cli.dispatch(["info"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == bframes.cli.info_text()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert bframes.cli.dispatch([]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == bframes.cli.help_text()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert bframes.cli.dispatch(["help"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == bframes.cli.help_text()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert bframes.cli.dispatch(["version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "bframes 0.1.0\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert bframes.cli.dispatch(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "bframes 0.1.0\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert bframes.cli.dispatch(["nonsense"]) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown command 'nonsense'")
+    }
+}
+
+test "cli encode rejects bad args with usage and exit 1" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
+        // missing everything
+        assert bframes.cli.dispatch(["encode"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("expected <in.raw> <out.mp4>")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // missing required flags
+        assert bframes.cli.dispatch(["encode", "/a.raw", "/a.mp4"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--width is required")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // bad numbers
+        assert bframes.cli.dispatch(["encode", "/a.raw", "/a.mp4", "--width", "abc", "--height", "4", "--fps", "10"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid number 'abc'")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // missing flag value
+        assert bframes.cli.dispatch(["encode", "/a.raw", "/a.mp4", "--width"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("missing value for --width")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // zero dimensions
+        assert bframes.cli.dispatch(["encode", "/a.raw", "/a.mp4", "--width", "0", "--height", "4", "--fps", "10"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("must be > 0")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // crf out of range
+        assert bframes.cli.dispatch(["encode", "/a.raw", "/a.mp4", "--width", "8", "--height", "4", "--fps", "10", "--crf", "99"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--crf must be between 0 and 51")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // unknown flag
+        assert bframes.cli.dispatch(["encode", "/a.raw", "/a.mp4", "--width", "8", "--height", "4", "--fps", "10", "--bogus"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown option '--bogus'")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // help wins
+        assert bframes.cli.dispatch(["encode", "--help"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: bframes encode")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // missing raw file
+        assert bframes.cli.dispatch(["encode", "/missing.raw", "/a.mp4", "--width", "8", "--height", "4", "--fps", "10"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("does not exist")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // raw file of the wrong size
+        std.sys.Fs.write("/bad.raw", b"12345")?
+        assert bframes.cli.dispatch(["encode", "/bad.raw", "/a.mp4", "--width", "8", "--height", "4", "--fps", "10"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("not a positive multiple")
+    }
+}
+
+test "cli render rejects bad args with usage and exit 1" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
+        // no entry
+        assert bframes.cli.dispatch(["render"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("expected <entry> [out.mp4]")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // unknown option
+        assert bframes.cli.dispatch(["render", "bframes.examples.hello.main", "--bogus"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown option '--bogus'")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // workers 0
+        assert bframes.cli.dispatch(["render", "bframes.examples.hello.main", "--workers", "0"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--workers must be >= 1")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // workers not a number
+        assert bframes.cli.dispatch(["render", "bframes.examples.hello.main", "--workers", "x"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid number 'x'")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // crf out of range
+        assert bframes.cli.dispatch(["render", "bframes.examples.hello.main", "--crf", "60"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--crf must be between 0 and 51")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // bad name
+        assert bframes.cli.dispatch(["render", "foo.bar.baz", "--name", "../evil"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("not a usable binary name")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // missing audio file
+        assert bframes.cli.dispatch(["render", "bframes.examples.hello.main", "--audio", "/nope.wav"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("audio file '/nope.wav' does not exist")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // skip-build with no binary
+        assert bframes.cli.dispatch(["render", "bframes.examples.hello.main", "--skip-build"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("does not exist")
+
+        // --help prints usage, exit 0
+        std.sys.Stdio.Capture.clear_stderr()
+        assert bframes.cli.dispatch(["render", "--help"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: bframes render")
+    }
+}
+
+test "cli ppm2png converts a PPM and rejects bad input" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
+        // 1x1 red pixel PPM -> PNG
+        std.sys.Fs.write("/one.ppm", b"P6\n1 1\n255\n\xff\x00\x00")?
+        assert bframes.cli.dispatch(["ppm2png", "/one.ppm", "/one.png"]) == 0
+        let png = std.sys.Fs.read("/one.png")?
+        assert png.len() > 60
+        assert png[0] == 0x89 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G'
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("1x1 (scale 1) -> /one.png")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // default out path replaces .ppm with .png; --scale 2 upscales to 2x2
+        assert bframes.cli.dispatch(["ppm2png", "/one.ppm", "--scale", "2"]) == 0
+        assert std.sys.Fs.exists("/one.png")?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("2x2 (scale 2) -> /one.png")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // bad scale
+        assert bframes.cli.dispatch(["ppm2png", "/one.ppm", "--scale", "99"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--scale must be between 1 and 16")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // missing input
+        assert bframes.cli.dispatch(["ppm2png", "/nope.ppm", "/n.png"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("does not exist")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // corrupt PPM
+        std.sys.Fs.write("/bad.ppm", b"P3\n1 1\n255\n0 0 0")?
+        assert bframes.cli.dispatch(["ppm2png", "/bad.ppm", "/bad.png"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("not a binary PPM")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // no arguments -> usage
+        assert bframes.cli.dispatch(["ppm2png"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("expected <in.ppm> [out.png]")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // --help
+        assert bframes.cli.dispatch(["ppm2png", "--help"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("usage: bframes ppm2png")
+    }
+}

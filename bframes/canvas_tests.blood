@@ -1,0 +1,499 @@
+namespace bframes.canvas
+
+// QA tests for the software rasteriser.
+
+priv fn t_px(c: Canvas, x: u64, y: u64) -> (u8, u8, u8) {
+    let o = (y * c.w + x) * 3
+    (c.px.byte(o), c.px.byte(o + 1), c.px.byte(o + 2))
+}
+
+priv fn t_lum(c: Canvas, x: u64, y: u64) -> i64 {
+    let p = t_px(c, x, y)
+    p.0.to_i64() + p.1.to_i64() + p.2.to_i64()
+}
+
+priv fn t_white() -> bframes.color.Color {
+    bframes.color.rgb(255, 255, 255)
+}
+
+priv fn t_black() -> bframes.color.Color {
+    bframes.color.rgb(0, 0, 0)
+}
+
+priv fn t_red() -> bframes.color.Color {
+    bframes.color.rgb(255, 0, 0)
+}
+
+test "canvas new and safe degenerate input" {
+    let z = new(0, 5)
+    assert z.px.len() == 0
+    let z2 = new(5, 0)
+    assert z2.px.len() == 0
+    let huge = new(18446744073709551615, 18446744073709551615)
+    assert huge.px.len() == 0
+    let cap = new(100000, 2)
+    assert cap.px.len() == 0
+    let cap2 = new(2, 100000)
+    assert cap2.px.len() == 0
+    fill(mut cap, t_red())
+    fill_rect(mut cap, 0.0, 0.0, 10.0, 10.0, Paint.Solid(t_red()))
+    let c = new(3, 2)
+    assert c.px.len() == 18
+    for k in 0..18 {
+        assert c.px.byte(k) == 0
+    }
+}
+
+test "canvas fill solid and opaque fast path" {
+    let c = new(4, 3)
+    fill(mut c, t_red())
+    assert t_px(c, 0, 0) == (255, 0, 0)
+    assert t_px(c, 3, 2) == (255, 0, 0)
+    // translucent fill blends over existing
+    fill(mut c, bframes.color.rgba(0, 0, 255, 0.5))
+    assert t_px(c, 1, 1) == (128, 0, 128)
+    // alpha 0 is a no-op
+    fill(mut c, bframes.color.rgba(0, 255, 0, 0.0))
+    assert t_px(c, 1, 1) == (128, 0, 128)
+    // invalid colour channels clamp, NaN alpha is a no-op
+    let c2 = new(2, 1)
+    fill(mut c2, bframes.color.from_f64(2.0, 0.0 - 1.0, 0.5, 1.0))
+    assert t_px(c2, 0, 0) == (255, 0, 128)
+    fill(mut c2, bframes.color.from_f64(0.0, 0.0, 0.0, 0.0 / 0.0))
+    assert t_px(c2, 0, 0) == (255, 0, 128)
+}
+
+test "canvas rect exact and AA edge" {
+    let c = new(8, 4)
+    fill(mut c, t_white())
+    fill_rect(mut c, 1.0, 1.0, 4.0, 2.0, Paint.Solid(t_red()))
+    assert t_px(c, 0, 0) == (255, 255, 255)
+    assert t_px(c, 1, 1) == (255, 0, 0)
+    assert t_px(c, 4, 2) == (255, 0, 0)
+    assert t_px(c, 5, 1) == (255, 255, 255)
+    assert t_px(c, 1, 3) == (255, 255, 255)
+    // fractional edges
+    let f = new(4, 1)
+    fill(mut f, t_white())
+    fill_rect(mut f, 0.5, 0.0, 2.0, 1.0, Paint.Solid(t_red()))
+    assert t_px(f, 0, 0) == (255, 128, 128)
+    assert t_px(f, 1, 0) == (255, 0, 0)
+    assert t_px(f, 2, 0) == (255, 128, 128)
+    assert t_px(f, 3, 0) == (255, 255, 255)
+    // fractional y edge
+    let g = new(1, 3)
+    fill(mut g, t_white())
+    fill_rect(mut g, 0.0, 0.75, 1.0, 1.0, Paint.Solid(t_black()))
+    // row 0 overlap 0.25 -> 191, row 1 overlap 0.75 -> 64
+    assert t_px(g, 0, 0) == (191, 191, 191)
+    assert t_px(g, 0, 1) == (64, 64, 64)
+    assert t_px(g, 0, 2) == (255, 255, 255)
+    // zero / negative / out of bounds / NaN rects are no-ops
+    fill_rect(mut g, 0.0, 0.0, 0.0, 1.0, Paint.Solid(t_red()))
+    fill_rect(mut g, 0.0, 0.0, 0.0 - 2.0, 1.0, Paint.Solid(t_red()))
+    fill_rect(mut g, 0.0 / 0.0, 0.0, 5.0, 5.0, Paint.Solid(t_red()))
+    fill_rect(mut g, 50.0, 50.0, 5.0, 5.0, Paint.Solid(t_red()))
+    assert t_px(g, 0, 1) == (64, 64, 64)
+}
+
+test "canvas blend arithmetic rounding" {
+    let c = new(1, 1)
+    fill(mut c, t_white())
+    blend(mut c, 0, 0, bframes.color.rgba(0, 0, 0, 0.5), 1.0)
+    assert t_px(c, 0, 0) == (128, 128, 128)
+    let d = new(1, 1)
+    fill(mut d, t_white())
+    blend(mut d, 0, 0, t_red(), 0.25)
+    assert t_px(d, 0, 0) == (255, 191, 191)
+    // coverage multiplied with alpha
+    let e = new(1, 1)
+    fill(mut e, t_black())
+    blend(mut e, 0, 0, bframes.color.rgba(255, 255, 255, 0.5), 0.5)
+    // a = 0.25 -> 255*0.25 = 63.75 -> 64
+    assert t_px(e, 0, 0) == (64, 64, 64)
+    // out of bounds / zero coverage / NaN
+    blend(mut e, -1, 0, t_red(), 1.0)
+    blend(mut e, 1, 0, t_red(), 1.0)
+    blend(mut e, 0, 1, t_red(), 1.0)
+    blend(mut e, 0, 0, t_red(), 0.0)
+    blend(mut e, 0, 0, t_red(), 0.0 / 0.0)
+    assert t_px(e, 0, 0) == (64, 64, 64)
+    // clamping of colour channels
+    let k = new(1, 1)
+    blend(mut k, 0, 0, bframes.color.from_f64(3.0, 0.0 - 3.0, 0.5, 1.0), 1.0)
+    assert t_px(k, 0, 0) == (255, 0, 128)
+}
+
+test "canvas round rect corners" {
+    let c = new(20, 20)
+    fill(mut c, t_white())
+    fill_round_rect(mut c, 2.0, 2.0, 16.0, 16.0, 6.0, Paint.Solid(t_black()))
+    assert t_px(c, 10, 10) == (0, 0, 0)
+    assert t_px(c, 10, 2) == (0, 0, 0)
+    assert t_px(c, 2, 10) == (0, 0, 0)
+    // rounded corners are not filled
+    assert t_lum(c, 2, 2) > 500
+    // symmetric corners
+    assert t_px(c, 2, 2) == t_px(c, 17, 2)
+    assert t_px(c, 2, 2) == t_px(c, 2, 17)
+    assert t_px(c, 2, 2) == t_px(c, 17, 17)
+    // rounded corner transitions smoothly
+    let e = new(12, 12)
+    fill(mut e, t_white())
+    fill_round_rect(mut e, 1.0, 1.0, 10.0, 10.0, 5.0, Paint.Solid(t_black()))
+    // centre of shape is black; extreme corner pixel is white
+    assert t_px(e, 6, 6) == (0, 0, 0)
+    assert t_lum(e, 1, 1) > 400
+    // rx <= 0 falls back to rect, huge rx clamps to pill
+    let f = new(10, 10)
+    fill(mut f, t_white())
+    fill_round_rect(mut f, 1.0, 1.0, 8.0, 8.0, 0.0, Paint.Solid(t_red()))
+    assert t_px(f, 1, 1) == (255, 0, 0)
+    let p = new(10, 4)
+    fill(mut p, t_white())
+    fill_round_rect(mut p, 0.0, 0.0, 10.0, 4.0, 999.0, Paint.Solid(t_black()))
+    assert t_px(p, 5, 2) == (0, 0, 0)
+    // degenerate sizes do nothing
+    fill_round_rect(mut p, 0.0, 0.0, 0.0, 4.0, 2.0, Paint.Solid(t_red()))
+    fill_round_rect(mut p, 0.0 / 0.0, 0.0, 4.0, 4.0, 2.0, Paint.Solid(t_red()))
+    assert t_px(p, 5, 2) == (0, 0, 0)
+}
+
+test "canvas circle symmetric coverage" {
+    let c = new(16, 16)
+    fill_circle(mut c, 8.0, 8.0, 5.5, Paint.Solid(t_white()))
+    // horizontal / vertical / diagonal mirror symmetry exact
+    for y in 0..16u64 {
+        for x in 0..16u64 {
+            let p = t_px(c, x, y)
+            assert p == t_px(c, 15 - x, y)
+            assert p == t_px(c, x, 15 - y)
+            assert p == t_px(c, y, x)
+        }
+    }
+    assert t_px(c, 8, 8) == (255, 255, 255)
+    assert t_px(c, 0, 0) == (0, 0, 0)
+    // AA ring pixel has partial coverage
+    let edge = t_px(c, 13, 8)
+    assert edge.0 > 0 && edge.0 < 255
+    // ellipse symmetry and fractional centre
+    let e = new(20, 12)
+    fill_ellipse(mut e, 10.0, 6.0, 7.5, 4.5, Paint.Solid(t_white()))
+    for y in 0..12u64 {
+        for x in 0..20u64 {
+            assert t_px(e, x, y) == t_px(e, 19 - x, y)
+            assert t_px(e, x, y) == t_px(e, x, 11 - y)
+        }
+    }
+    assert t_px(e, 10, 6) == (255, 255, 255)
+    assert t_px(e, 0, 0) == (0, 0, 0)
+    // tiny circle uses supersampling and is symmetric with partial coverage
+    let s = new(8, 8)
+    fill_circle(mut s, 4.0, 4.0, 0.9, Paint.Solid(t_white()))
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            assert t_px(s, x, y) == t_px(s, 7 - x, y)
+            assert t_px(s, x, y) == t_px(s, 7 - x, 7 - y)
+        }
+    }
+    let mid = t_px(s, 4, 4)
+    assert mid.0 > 100 && mid.0 < 255
+    // invalid radii are no-ops
+    let z = new(4, 4)
+    fill_circle(mut z, 2.0, 2.0, 0.0, Paint.Solid(t_red()))
+    fill_circle(mut z, 2.0, 2.0, 0.0 - 1.0, Paint.Solid(t_red()))
+    fill_circle(mut z, 2.0, 2.0, 0.0 / 0.0, Paint.Solid(t_red()))
+    fill_ellipse(mut z, 2.0, 2.0, 2.0, 0.0, Paint.Solid(t_red()))
+    assert t_px(z, 2, 2) == (0, 0, 0)
+}
+
+test "canvas polygon concave and holes" {
+    // concave L shape
+    let c = new(8, 8)
+    fill(mut c, t_white())
+    let l: [f64] = [1.0, 1.0, 7.0, 1.0, 7.0, 3.0, 3.0, 3.0, 3.0, 7.0, 1.0, 7.0]
+    fill_polygon(mut c, l, Paint.Solid(t_black()))
+    assert t_px(c, 2, 2) == (0, 0, 0)
+    assert t_px(c, 5, 2) == (0, 0, 0)
+    assert t_px(c, 2, 5) == (0, 0, 0)
+    assert t_px(c, 5, 5) == (255, 255, 255)
+    assert t_lum(c, 4, 3) > 700
+    // ring: outer + inner with opposite winding
+    let r = new(12, 12)
+    fill(mut r, t_white())
+    // outlined outer loop, bridge in, inner loop reversed, bridge back out
+    let ring: [f64] = [1.0, 1.0, 11.0, 1.0, 11.0, 11.0, 1.0, 11.0, 3.0, 9.0, 9.0, 9.0, 9.0, 3.0, 3.0, 3.0, 3.0, 9.0, 1.0, 11.0]
+    fill_polygon(mut r, ring, Paint.Solid(t_black()))
+    assert t_px(r, 5, 5) == (255, 255, 255)
+    assert t_px(r, 2, 2) == (0, 0, 0)
+    assert t_px(r, 5, 2) == (0, 0, 0)
+    assert t_px(r, 5, 10) == (0, 0, 0)
+    assert t_px(r, 0, 0) == (255, 255, 255)
+    // same winding fills the hole (non-zero rule)
+    let r2 = new(12, 12)
+    fill(mut r2, t_white())
+    // same winding on the inner loop -> non-zero rule fills the hole
+    let solid: [f64] = [1.0, 1.0, 11.0, 1.0, 11.0, 11.0, 1.0, 11.0, 3.0, 9.0, 3.0, 3.0, 9.0, 3.0, 9.0, 9.0, 3.0, 9.0, 1.0, 11.0]
+    fill_polygon(mut r2, solid, Paint.Solid(t_black()))
+    assert t_px(r2, 5, 5) == (0, 0, 0)
+    // fractional edge AA
+    let a = new(4, 1)
+    fill(mut a, t_white())
+    let tri: [f64] = [0.5, 0.0, 2.5, 0.0, 0.5, 1.0]
+    fill_polygon(mut a, tri, Paint.Solid(t_red()))
+    let edge = t_px(a, 2, 0)
+    assert edge.0 == 255 && edge.1 > 0 && edge.1 < 255
+    // degenerate polygons are no-ops
+    let z = new(4, 4)
+    fill_polygon(mut z, [], Paint.Solid(t_red()))
+    fill_polygon(mut z, [1.0, 1.0, 2.0, 2.0], Paint.Solid(t_red()))
+    fill_polygon(mut z, [0.0 / 0.0, 1.0, 2.0, 2.0, 3.0, 1.0], Paint.Solid(t_red()))
+    assert t_px(z, 2, 1) == (0, 0, 0)
+}
+
+test "canvas gradients endpoints and mid" {
+    let c = new(4, 1)
+    let lg = LinearGrad { x1: 0.0, y1: 0.0, x2: 4.0, y2: 0.0, from: bframes.color.rgb(0, 0, 0), to: bframes.color.rgb(255, 255, 255) }
+    fill_rect(mut c, 0.0, 0.0, 4.0, 1.0, Paint.Linear(lg))
+    assert t_px(c, 0, 0) == (32, 32, 32)
+    assert t_px(c, 1, 0) == (96, 96, 96)
+    assert t_px(c, 2, 0) == (159, 159, 159)
+    assert t_px(c, 3, 0) == (223, 223, 223)
+    // clamp endpoints outside the gradient axis
+    let d = new(6, 1)
+    let lg2 = LinearGrad { x1: 2.0, y1: 0.0, x2: 4.0, y2: 0.0, from: bframes.color.rgb(0, 0, 0), to: bframes.color.rgb(200, 100, 50) }
+    fill_rect(mut d, 0.0, 0.0, 6.0, 1.0, Paint.Linear(lg2))
+    assert t_px(d, 0, 0) == (0, 0, 0)
+    assert t_px(d, 5, 0) == (200, 100, 50)
+    // t at x=3.5 is 0.75
+    assert t_px(d, 3, 0) == (150, 75, 38)
+    // degenerate linear -> 'to'
+    let e = new(2, 1)
+    let lg3 = LinearGrad { x1: 1.0, y1: 1.0, x2: 1.0, y2: 1.0, from: bframes.color.rgb(0, 0, 0), to: bframes.color.rgb(10, 20, 30) }
+    fill_rect(mut e, 0.0, 0.0, 2.0, 1.0, Paint.Linear(lg3))
+    assert t_px(e, 0, 0) == (10, 20, 30)
+    // radial: from at centre, to at radius
+    let r = new(9, 9)
+    let rg = RadialGrad { cx: 4.0, cy: 4.0, r: 4.0, from: bframes.color.rgb(0, 0, 0), to: bframes.color.rgb(255, 255, 255) }
+    fill_rect(mut r, 0.0, 0.0, 9.0, 9.0, Paint.Radial(rg))
+    // centre pixel centre (4.5,4.5) dist sqrt(0.5)/4 = 0.17678 -> 45
+    assert t_px(r, 4, 4) == (45, 45, 45)
+    assert t_px(r, 4, 8) == (255, 255, 255)
+    // degenerate radial -> 'to'
+    let r2 = new(2, 1)
+    let rg2 = RadialGrad { cx: 0.0, cy: 0.0, r: 0.0, from: bframes.color.rgb(255, 0, 0), to: bframes.color.rgb(1, 2, 3) }
+    fill_rect(mut r2, 0.0, 0.0, 2.0, 1.0, Paint.Radial(rg2))
+    assert t_px(r2, 0, 0) == (1, 2, 3)
+    // translucent gradient over white
+    let t = new(2, 1)
+    fill(mut t, t_white())
+    let lg4 = LinearGrad { x1: 0.0, y1: 0.0, x2: 2.0, y2: 0.0, from: bframes.color.rgba(0, 0, 0, 0.5), to: bframes.color.rgba(0, 0, 0, 0.5) }
+    fill_rect(mut t, 0.0, 0.0, 2.0, 1.0, Paint.Linear(lg4))
+    assert t_px(t, 0, 0) == (128, 128, 128)
+}
+
+test "canvas clips nested and AA" {
+    let c = new(10, 10)
+    fill(mut c, t_white())
+    push_clip(mut c, 2.0, 2.0, 6.0, 6.0)
+    fill(mut c, t_black())
+    assert t_px(c, 0, 0) == (255, 255, 255)
+    assert t_px(c, 2, 2) == (0, 0, 0)
+    assert t_px(c, 7, 7) == (0, 0, 0)
+    assert t_px(c, 8, 8) == (255, 255, 255)
+    push_clip(mut c, 4.0, 4.0, 3.0, 3.0)
+    fill(mut c, bframes.color.rgb(255, 0, 0))
+    assert t_px(c, 4, 4) == (255, 0, 0)
+    assert t_px(c, 6, 6) == (255, 0, 0)
+    assert t_px(c, 3, 3) == (0, 0, 0)
+    assert t_px(c, 7, 7) == (0, 0, 0)
+    pop_clip(mut c)
+    fill(mut c, bframes.color.rgb(0, 0, 255))
+    assert t_px(c, 2, 2) == (0, 0, 255)
+    assert t_px(c, 7, 7) == (0, 0, 255)
+    assert t_px(c, 1, 1) == (255, 255, 255)
+    pop_clip(mut c)
+    pop_clip(mut c) // mismatched pop on empty stack is a no-op
+    assert c.clips.len() == 0
+    // clip applies to stroke and blend too
+    push_clip(mut c, 0.0, 0.0, 2.0, 2.0)
+    blend(mut c, 5, 5, t_red(), 1.0)
+    assert t_px(c, 5, 5) == (0, 0, 255)
+    stroke_polyline(mut c, [0.0, 0.0, 9.0, 9.0], 2.0, t_red(), false)
+    assert t_px(c, 1, 1) == (255, 0, 0)
+    assert t_px(c, 5, 5) == (0, 0, 255)
+    pop_clip(mut c)
+    // fractional clip edge is AA
+    let f = new(5, 1)
+    fill(mut f, t_white())
+    push_clip(mut f, 1.5, 0.0, 2.0, 1.0)
+    fill(mut f, t_red())
+    assert t_px(f, 1, 0) == (255, 128, 128)
+    assert t_px(f, 2, 0) == (255, 0, 0)
+    assert t_px(f, 3, 0) == (255, 128, 128)
+    assert t_px(f, 4, 0) == (255, 255, 255)
+    pop_clip(mut f)
+    // empty clip hides everything; deep nesting works
+    let g = new(6, 6)
+    fill(mut g, t_white())
+    for _ in 0..40u64 {
+        push_clip(mut g, 1.0, 1.0, 4.0, 4.0)
+    }
+    fill(mut g, t_black())
+    assert t_px(g, 2, 2) == (0, 0, 0)
+    assert t_px(g, 0, 0) == (255, 255, 255)
+    for _ in 0..40u64 {
+        pop_clip(mut g)
+    }
+    push_clip(mut g, 3.0, 3.0, 0.0, 0.0)
+    fill(mut g, t_red())
+    assert t_px(g, 2, 2) == (0, 0, 0)
+    assert t_px(g, 3, 3) == (0, 0, 0)
+    pop_clip(mut g)
+    // out-of-canvas clip is harmless
+    push_clip(mut g, 50.0, 50.0, 5.0, 5.0)
+    fill(mut g, t_red())
+    assert t_px(g, 2, 2) == (0, 0, 0)
+    pop_clip(mut g)
+    // inverted clip
+    push_clip(mut g, 3.0, 3.0, 0.0 - 2.0, 2.0)
+    fill(mut g, t_red())
+    assert t_px(g, 3, 3) == (0, 0, 0)
+    pop_clip(mut g)
+}
+
+test "canvas stroke caps joins and thin lines" {
+    let c = new(12, 6)
+    fill(mut c, t_white())
+    stroke_polyline(mut c, [2.0, 3.0, 8.0, 3.0], 2.0, t_black(), false)
+    assert t_px(c, 5, 2) == (0, 0, 0)
+    assert t_px(c, 5, 3) == (0, 0, 0)
+    assert t_px(c, 5, 1) == (255, 255, 255)
+    assert t_px(c, 5, 4) == (255, 255, 255)
+    // round caps reach past segment endpoints with partial coverage
+    let cap = t_lum(c, 1, 3)
+    assert cap > 0 && cap < 300
+    // thin line uses supersampling: width 0.5 centred on y=3
+    let t = new(12, 6)
+    fill(mut t, t_white())
+    stroke_polyline(mut t, [1.0, 3.0, 9.0, 3.0], 0.5, t_black(), false)
+    assert t_px(t, 5, 2) == (191, 191, 191)
+    assert t_px(t, 5, 3) == (191, 191, 191)
+    assert t_px(t, 5, 1) == (255, 255, 255)
+    // closed square outline, centre empty
+    let q = new(12, 12)
+    fill(mut q, t_white())
+    let sq: [f64] = [2.0, 2.0, 10.0, 2.0, 10.0, 10.0, 2.0, 10.0]
+    stroke_polyline(mut q, sq, 2.0, t_red(), true)
+    assert t_px(q, 6, 6) == (255, 255, 255)
+    assert t_px(q, 6, 2) == (255, 0, 0)
+    assert t_px(q, 2, 6) == (255, 0, 0)
+    assert t_px(q, 6, 10) == (255, 0, 0)
+    // closed=false leaves the last edge open
+    let o = new(12, 12)
+    fill(mut o, t_white())
+    stroke_polyline(mut o, sq, 2.0, t_black(), false)
+    assert t_px(o, 6, 2) == (0, 0, 0)
+    assert t_px(o, 6, 10) == (0, 0, 0)
+    assert t_px(o, 2, 6) == (255, 255, 255)
+    // single point draws a dot; zero width/empty pts are no-ops
+    let d = new(6, 6)
+    stroke_polyline(mut d, [3.0, 3.0], 2.0, t_white(), false)
+    // quarter of the 2px disk covers pixel (3,3) -> about 78%
+    let dpx = t_px(d, 3, 3)
+    assert dpx.0 > 170 && dpx.0 < 240
+    let z = new(4, 4)
+    stroke_polyline(mut z, [0.0, 0.0, 4.0, 4.0], 0.0, t_red(), false)
+    stroke_polyline(mut z, [0.0, 0.0, 4.0, 4.0], 0.0 - 1.0, t_red(), false)
+    stroke_polyline(mut z, [], 2.0, t_red(), false)
+    stroke_polyline(mut z, [0.0 / 0.0, 0.0, 4.0, 4.0], 2.0, t_red(), false)
+    assert t_px(z, 2, 2) == (0, 0, 0)
+    // translucent stroke stays translucent at joins (union coverage, not double blend)
+    let u = new(12, 12)
+    fill(mut u, t_white())
+    let v: [f64] = [2.0, 2.0, 2.0, 10.0, 10.0, 10.0]
+    stroke_polyline(mut u, v, 2.0, bframes.color.rgba(0, 0, 0, 0.5), false)
+    let joint = t_px(u, 2, 10)
+    assert joint == (128, 128, 128)
+}
+
+test "canvas PPM output header and bytes" {
+    provide { std.sys.Host } {
+        let c = new(2, 2)
+        fill_rect(mut c, 0.0, 0.0, 1.0, 1.0, Paint.Solid(bframes.color.rgb(255, 0, 0)))
+        fill_rect(mut c, 1.0, 0.0, 1.0, 1.0, Paint.Solid(bframes.color.rgb(0, 255, 0)))
+        fill_rect(mut c, 0.0, 1.0, 1.0, 1.0, Paint.Solid(bframes.color.rgb(0, 0, 255)))
+        fill_rect(mut c, 1.0, 1.0, 1.0, 1.0, Paint.Solid(bframes.color.rgb(10, 20, 30)))
+        let ok = try { write_ppm(c, "work/_canvas_test.ppm")?; true } catch { std.sys.IoError { .. } => false }
+        assert ok
+        let got: Vec<u8> = try { std.sys.Fs.read("work/_canvas_test.ppm")? } catch { std.sys.IoError { .. } => [] }
+        assert got.len() == 11 + 12
+        let head = "P6\n2 2\n255\n"
+        for k in 0..head.len() {
+            assert got[k] == head.byte(k)
+        }
+        assert got[11] == 255 && got[12] == 0 && got[13] == 0
+        assert got[14] == 0 && got[15] == 255 && got[16] == 0
+        assert got[17] == 0 && got[18] == 0 && got[19] == 255
+        assert got[20] == 10 && got[21] == 20 && got[22] == 30
+        // a bad destination path returns IoError, never traps
+        let bad = try { write_ppm(c, "work/_missing_dir_/x.ppm")?; true } catch { std.sys.IoError { .. } => false }
+        assert !bad
+        // malformed canvas (short buffer / too large) fails IoError, never traps
+        let badc = Canvas { w: 2, h: 2, px: std.bytes.Bytes.new() }
+        let bad1 = try { write_ppm(badc, "work/_canvas_bad.ppm")?; true } catch { std.sys.IoError { .. } => false }
+        assert !bad1
+        let badc2 = Canvas { w: 100000, h: 100000, px: std.bytes.Bytes.new() }
+        let bad2 = try { write_ppm(badc2, "work/_canvas_bad.ppm")?; true } catch { std.sys.IoError { .. } => false }
+        assert !bad2
+        // empty canvas writes a valid header with no data
+        let z = new(0, 0)
+        let zok = try { write_ppm(z, "work/_canvas_empty.ppm")?; true } catch { std.sys.IoError { .. } => false }
+        assert zok
+        let zg: Vec<u8> = try { std.sys.Fs.read("work/_canvas_empty.ppm")? } catch { std.sys.IoError { .. } => [] }
+        let zh = "P6\n0 0\n255\n"
+        assert zg.len() == zh.len()
+        for k in 0..zh.len() {
+            assert zg[k] == zh.byte(k)
+        }
+    }
+}
+
+test "canvas bad geometry and paint inputs are safe" {
+    let c = new(8, 8)
+    fill(mut c, t_white())
+    // NaN / infinite coordinates
+    push_clip(mut c, 0.0 / 0.0, 0.0, 4.0, 4.0)
+    fill(mut c, t_red())
+    assert t_px(c, 1, 1) == (255, 255, 255)
+    pop_clip(mut c)
+    push_clip(mut c, 0.0, 0.0, 1.0 / 0.0, 4.0)
+    fill(mut c, t_red())
+    assert t_px(c, 1, 1) == (255, 255, 255)
+    pop_clip(mut c)
+    fill_rect(mut c, 0.0, 0.0, 1.0 / 0.0, 4.0, Paint.Solid(t_red()))
+    fill_circle(mut c, 4.0, 4.0, 1.0 / 0.0, Paint.Solid(t_red()))
+    fill_ellipse(mut c, 4.0, 4.0, 0.0 / 0.0, 2.0, Paint.Solid(t_red()))
+    fill_polygon(mut c, [0.0, 0.0, 1.0 / 0.0, 0.0, 4.0, 4.0], Paint.Solid(t_red()))
+    fill_polygon(mut c, [0.0, 0.0, 1.0e30, 0.0, 4.0, 4.0], Paint.Solid(t_red()))
+    stroke_polyline(mut c, [0.0, 0.0, 8.0, 8.0], 0.0 / 0.0, t_red(), false)
+    stroke_polyline(mut c, [0.0, 0.0, 8.0, 8.0], 1.0 / 0.0, t_red(), false)
+    stroke_polyline(mut c, [0.0, 0.0, 1.0 / 0.0, 8.0], 2.0, t_red(), false)
+    assert t_px(c, 1, 1) == (255, 255, 255)
+    // infinite radius clamps to a pill, NaN radius behaves as a square rect
+    let pill = new(6, 3)
+    fill_round_rect(mut pill, 0.0, 0.0, 6.0, 3.0, 1.0 / 0.0, Paint.Solid(t_black()))
+    assert t_px(pill, 3, 1) == (0, 0, 0)
+    let nanr = new(4, 4)
+    fill_round_rect(mut nanr, 0.0, 0.0, 4.0, 4.0, 0.0 / 0.0, Paint.Solid(t_black()))
+    assert t_px(nanr, 1, 1) == (0, 0, 0)
+    // odd-length point list ignores the trailing coordinate
+    fill_polygon(mut c, [1.0, 1.0, 3.0, 1.0, 3.0, 3.0, 1.0], Paint.Solid(t_black()))
+    assert t_px(c, 2, 1) == (0, 0, 0)
+    // paints with NaN gradient endpoints / colours are safe
+    let lg = LinearGrad { x1: 0.0 / 0.0, y1: 0.0, x2: 4.0, y2: 0.0, from: bframes.color.from_f64(0.0 / 0.0, 0.0, 0.0, 1.0), to: bframes.color.rgb(10, 20, 30) }
+    fill_rect(mut c, 4.0, 4.0, 2.0, 2.0, Paint.Linear(lg))
+    let rg = RadialGrad { cx: 0.0 / 0.0, cy: 0.0, r: 3.0, from: bframes.color.rgb(255, 0, 0), to: bframes.color.rgb(0, 0, 255) }
+    fill_rect(mut c, 4.0, 4.0, 2.0, 2.0, Paint.Radial(rg))
+    assert t_px(c, 4, 4) == (0, 0, 255)
+}

@@ -1,0 +1,97 @@
+namespace bframes.geom
+
+// 2D affine transform, screen coordinates (x right, y down).
+// Maps (x, y) -> (a*x + c*y + e, b*x + d*y + f).
+@derive(Copy)
+pub struct Transform {
+    pub a: f64
+    pub b: f64
+    pub c: f64
+    pub d: f64
+    pub e: f64
+    pub f: f64
+}
+
+@derive(Copy, Eq)
+pub enum Align {
+    Left
+    Center
+    Right
+}
+
+pub fn identity() -> Transform {
+    Transform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+pub fn translate(x: f64, y: f64) -> Transform {
+    Transform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: x, f: y }
+}
+
+pub fn scale(sx: f64, sy: f64) -> Transform {
+    Transform { a: sx, b: 0.0, c: 0.0, d: sy, e: 0.0, f: 0.0 }
+}
+
+// Positive degrees rotate clockwise on screen (because y points down).
+pub fn rotate(deg: f64) -> Transform {
+    let r = deg * 3.141592653589793 / 180.0
+    let cs = std.f64.cos(r)
+    let sn = std.f64.sin(r)
+    Transform { a: cs, b: sn, c: 0.0 - sn, d: cs, e: 0.0, f: 0.0 }
+}
+
+// Compose: apply `first`, then `second`. Equivalent to matrix product second * first.
+pub fn then(first: Transform, second: Transform) -> Transform {
+    Transform {
+        a: second.a * first.a + second.c * first.b
+        b: second.b * first.a + second.d * first.b
+        c: second.a * first.c + second.c * first.d
+        d: second.b * first.c + second.d * first.d
+        e: second.a * first.e + second.c * first.f + second.e
+        f: second.b * first.e + second.d * first.f + second.f
+    }
+}
+
+pub fn apply(t: Transform, x: f64, y: f64) -> (f64, f64) {
+    (t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f)
+}
+
+pub fn inverse(t: Transform) -> Transform {
+    let det = t.a * t.d - t.b * t.c
+    if det == 0.0 {
+        identity()
+    } else {
+        let id = 1.0 / det
+        Transform {
+            a: t.d * id
+            b: 0.0 - t.b * id
+            c: 0.0 - t.c * id
+            d: t.a * id
+            e: (t.c * t.f - t.d * t.e) * id
+            f: (t.b * t.e - t.a * t.f) * id
+        }
+    }
+}
+
+// Uniform-equivalent linear scale: sqrt(|det|).
+pub fn scale_factor(t: Transform) -> f64 {
+    let det = t.a * t.d - t.b * t.c
+    let ad = if det < 0.0 { 0.0 - det } else { det }
+    std.f64.sqrt(ad)
+}
+
+test "translate then rotate" {
+    let t = then(translate(10.0, 0.0), rotate(90.0))
+    let p = apply(t, 1.0, 0.0)
+    // (1,0) -> (11,0) -> rotate 90 cw -> (0,11)
+    assert p.0 > -0.001 && p.0 < 0.001
+    assert p.1 > 10.999 && p.1 < 11.001
+}
+
+test "inverse round trip" {
+    let t = then(then(translate(30.0, -12.0), rotate(33.0)), scale(2.0, 0.5))
+    let q = apply(t, 7.0, 9.0)
+    let back = apply(inverse(t), q.0, q.1)
+    assert back.0 > 6.999 && back.0 < 7.001
+    assert back.1 > 8.999 && back.1 < 9.001
+    assert scale_factor(scale(2.0, 0.5)) > 0.999 && scale_factor(scale(2.0, 0.5)) < 1.001
+}

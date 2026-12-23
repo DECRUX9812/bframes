@@ -1,0 +1,420 @@
+namespace bframes.tools.ppm2png
+
+// ============================================================================
+// ppm2png — convert a binary PPM (P6) still rendered by `build/<name> still`
+// into a PNG for viewing. Pure Blood, no external programs: PNG is written
+// with stored (uncompressed) DEFLATE blocks, so the file is bigger than a
+// zlib'd PNG but pixel-exact and readable by every PNG decoder.
+//
+// PUBLIC API
+//   (the `bframes ppm2png` subcommand in bframes/cli.blood drives these)
+//   struct PpmImage { width, height, pixels }   RGB24 rows (width*height*3 bytes)
+//   struct PpmError { message }        failure payload of parse_ppm
+//   parse_ppm(data: [u8]) -> PpmImage fails { PpmError }
+//   scale_nearest(img, k) -> PpmImage  integer nearest-neighbour upscale (k 1..16)
+//   encode_png(img) -> Vec<u8>         PNG bytes (IHDR / IDAT / IEND)
+//   crc32(bytes) -> u32                IEEE CRC-32
+//   adler32(bytes) -> u32              zlib Adler-32
+//   usage() -> str
+// ============================================================================
+
+pub struct PpmImage {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+}
+
+pub struct PpmError {
+    pub message: str
+}
+
+pub fn usage() -> str {
+    "usage: ppm2png <in.ppm> [out.png] [--scale N]\n  converts a binary PPM (P6, maxval 255) still to PNG (default out: same name with .png)\n  --scale N   nearest-neighbour integer upscale, 1..16 (default 1), handy for small preview frames\n"
+}
+
+// ----------------------------------------------------------------------------
+// checksums
+// ----------------------------------------------------------------------------
+
+priv fn crc_table() -> Vec<u32> {
+    let t: Vec<u32> = Vec.with_capacity<u32>(256)
+    let n: u32 = 0
+    while n < 256 {
+        let c: u32 = n
+        let k: u32 = 0
+        while k < 8 {
+            if c & 1 == 1 {
+                c = 0xEDB88320 ^ (c >> 1)
+            } else {
+                c = c >> 1
+            }
+            k += 1
+        }
+        t.push(c)
+        n += 1
+    }
+    t
+}
+
+priv fn crc_step(crc: u32, table: [u32], bytes: [u8]) -> u32 {
+    let c = crc
+    for b in bytes {
+        let idx: u64 = ((c ^ b.to_u32()) & 0xFF).to_u64()
+        c = table[idx] ^ (c >> 8)
+    }
+    c
+}
+
+// Standard IEEE 802.3 CRC-32 (the polynomial PNG chunks use).
+pub fn crc32(bytes: [u8]) -> u32 {
+    let t = crc_table()
+    crc_step(0xFFFFFFFF, t.view_of(), bytes) ^ 0xFFFFFFFF
+}
+
+// zlib Adler-32 over the uncompressed data.
+pub fn adler32(bytes: [u8]) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    for x in bytes {
+        a = (a + x.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    (b << 16) | a
+}
+
+// ----------------------------------------------------------------------------
+// PPM parsing
+// ----------------------------------------------------------------------------
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn skip_ws_comments(data: [u8], start: u64) -> u64 {
+    let i = start
+    while i < data.len() {
+        let b = data[i]
+        if is_ws(b) {
+            i += 1
+        } else if b == '#' {
+            while i < data.len() && data[i] != '\n' { i += 1 }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn next_token(data: [u8], start: u64) -> Option<(str, u64)> {
+    let i = skip_ws_comments(data, start)
+    if i >= data.len() { return Option.None }
+    let j = i
+    while j < data.len() && !is_ws(data[j]) && data[j] != '#' { j += 1 }
+    if j == i { return Option.None }
+    let tok: Option<str> = try {
+        let s = std.text.from_utf8_slice(data[i..j])?
+        Option.Some(s)
+    } catch {
+        _ => Option.None
+    }
+    let .Some(s) = tok else { return Option.None }
+    Option.Some((s, j))
+}
+
+priv fn parse_u64(s: str) -> Option<u64> {
+    let r: Option<u64> = try {
+        let v = std.num.parse_u64(s)?
+        Option.Some(v)
+    } catch {
+        _ => Option.None
+    }
+    r
+}
+
+priv fn mul_u64(a: u64, b: u64) -> Option<u64> {
+    let r: Option<u64> = try {
+        let v = a.checked_mul(b)?
+        Option.Some(v)
+    } catch {
+        std.Overflow { .. } => Option.None
+    }
+    r
+}
+
+// Parses a binary PPM (magic P6, maxval 255, optional '#' comments between
+// header tokens). Returns a copy of the RGB24 raster. Never traps: bad magic,
+// zero dimensions, unsupported maxval, absurd dimensions or truncated data
+// fail with PpmError naming the problem.
+pub fn parse_ppm(data: [u8]) -> PpmImage fails { PpmError } {
+    let .Some((magic, p1)) = next_token(data, 0) else {
+        fail PpmError { message: "empty file or missing PPM header".clone() }
+    }
+    if magic != "P6" {
+        fail PpmError { message: "not a binary PPM (expected magic 'P6', got '$magic')".clone() }
+    }
+    let .Some((wt, p2)) = next_token(data, p1) else {
+        fail PpmError { message: "missing PPM width".clone() }
+    }
+    let .Some((ht, p3)) = next_token(data, p2) else {
+        fail PpmError { message: "missing PPM height".clone() }
+    }
+    let .Some((mt, p4)) = next_token(data, p3) else {
+        fail PpmError { message: "missing PPM maxval".clone() }
+    }
+    let .Some(w) = parse_u64(wt) else {
+        fail PpmError { message: "invalid PPM width '$wt'".clone() }
+    }
+    let .Some(h) = parse_u64(ht) else {
+        fail PpmError { message: "invalid PPM height '$ht'".clone() }
+    }
+    let .Some(mx) = parse_u64(mt) else {
+        fail PpmError { message: "invalid PPM maxval '$mt'".clone() }
+    }
+    if w == 0 || h == 0 {
+        fail PpmError { message: "PPM dimensions must be >= 1 (got ${w}x${h})".clone() }
+    }
+    if mx != 255 {
+        fail PpmError { message: "unsupported PPM maxval ${mx} (only 255 is supported)".clone() }
+    }
+    // Exactly one whitespace byte separates the header from the raster
+    // (accept CRLF as that one separator too).
+    if p4 >= data.len() || !is_ws(data[p4]) {
+        fail PpmError { message: "missing whitespace after PPM header".clone() }
+    }
+    let mut_start = p4 + 1
+    if data[p4] == '\r' && mut_start < data.len() && data[mut_start] == '\n' { mut_start += 1 }
+    let .Some(px_bytes) = mul_u64(w, h) else {
+        fail PpmError { message: "PPM dimensions ${w}x${h} overflow".clone() }
+    }
+    let .Some(need) = mul_u64(px_bytes, 3) else {
+        fail PpmError { message: "PPM dimensions ${w}x${h} overflow".clone() }
+    }
+    let avail = data.len() - mut_start
+    if need > avail {
+        fail PpmError { message: "truncated PPM raster: need ${need} bytes for ${w}x${h}, file has ${avail}".clone() }
+    }
+    let px: Vec<u8> = Vec.with_capacity<u8>(need)
+    let i: u64 = 0
+    while i < need {
+        px.push(data[mut_start + i])
+        i += 1
+    }
+    PpmImage { width: w, height: h, pixels: px }
+}
+
+// ----------------------------------------------------------------------------
+// scaling
+// ----------------------------------------------------------------------------
+
+// Nearest-neighbour integer upscale. k <= 1 returns the image unchanged;
+// k is clamped to 16 and further clamped so neither side exceeds 16384 px.
+pub fn scale_nearest(img: PpmImage, k: u64) -> PpmImage {
+    let s = if k <= 1 { return img.clone() } else if k > 16 { 16 } else { k }
+    let w = img.width
+    let h = img.height
+    if w == 0 || h == 0 { return img.clone() }
+    // A hand-built PpmImage can be inconsistent (pixels shorter than w*h*3):
+    // refuse it with an empty image instead of trapping.
+    if w > 40000 || h > 40000 || img.pixels.len() < w * h * 3 { return PpmImage { width: 0, height: 0, pixels: [] } }
+    // Clamp so w*s and h*s stay sane (<= 16384 each).
+    let ks = s
+    while ks > 1 && (w > 16384 / ks || h > 16384 / ks) { ks -= 1 }
+    if ks <= 1 { return img.clone() }
+    let w2 = w * ks
+    let h2 = h * ks
+    let out: Vec<u8> = Vec.with_capacity<u8>(w2 * h2 * 3)
+    let y2: u64 = 0
+    while y2 < h2 {
+        let sy = y2 / ks
+        let row = sy * w * 3
+        let x2: u64 = 0
+        while x2 < w2 {
+            let sx = x2 / ks
+            let o = row + sx * 3
+            out.push(img.pixels[o])
+            out.push(img.pixels[o + 1])
+            out.push(img.pixels[o + 2])
+            x2 += 1
+        }
+        y2 += 1
+    }
+    PpmImage { width: w2, height: h2, pixels: out }
+}
+
+// ----------------------------------------------------------------------------
+// PNG writing (truecolour RGB8, stored DEFLATE)
+// ----------------------------------------------------------------------------
+
+priv fn push_chunk(mut out: std.bytes.Bytes, table: [u32], tag: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let tag_len = tag.len()
+    let i: u64 = 0
+    while i < tag_len {
+        out.push_byte(tag.byte(i))
+        i += 1
+    }
+    out.push_bytes(data)
+    let tag_bytes = std.bytes.of_str(tag)
+    let crc = crc_step(0xFFFFFFFF, table, tag_bytes)
+    let crc2 = crc_step(crc, table, data) ^ 0xFFFFFFFF
+    out.push_u32_be(crc2)
+}
+
+// zlib stream with stored (uncompressed) DEFLATE blocks: 0x78 0x01 header,
+// blocks of at most 65535 bytes, then the big-endian Adler-32 of `data`.
+pub fn zlib_stored(data: [u8]) -> Vec<u8> {
+    let z = std.bytes.Bytes.with_capacity(data.len() + 64 + (data.len() / 65535 + 1) * 5)
+    z.push_byte(0x78)
+    z.push_byte(0x01)
+    let n = data.len()
+    let pos: u64 = 0
+    loop {
+        let rem = n - pos
+        let len = if rem > 65535 { 65535 } else { rem }
+        let last = pos + len == n
+        z.push_byte(if last { 0x01 } else { 0x00 })
+        let l16 = len.to_u16()
+        z.push_u16_le(l16)
+        z.push_u16_le((65535 - len).to_u16())
+        z.push_bytes(data[pos..pos + len])
+        pos += len
+        if last { break }
+    }
+    z.push_u32_be(adler32(data))
+    z.into_vec()
+}
+
+// Encodes an RGB24 image as a PNG file (bit depth 8, colour type 2):
+// signature, IHDR, one IDAT with filter-0 scanlines in a stored zlib stream,
+// IEND. Width and height must fit in u32 (checked; zero-size gives an empty
+// image PNG with a single 0x0 IHDR).
+pub fn encode_png(img: PpmImage) -> Vec<u8> {
+    let w = img.width
+    let h = img.height
+    // Hand-built inconsistent image (or absurd size): return no bytes, never trap.
+    if w > 100000 || h > 100000 || img.pixels.len() < w * h * 3 { return [] }
+    let table = crc_table()
+    let out = std.bytes.Bytes.with_capacity(img.pixels.len() + img.pixels.len() / 65535 * 5 + 128)
+    let sig: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+    out.push_bytes(sig)
+    // IHDR
+    let ihdr = std.bytes.Bytes.with_capacity(16)
+    ihdr.push_u32_be(w.to_u32())
+    ihdr.push_u32_be(h.to_u32())
+    ihdr.push_byte(8)
+    ihdr.push_byte(2)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    push_chunk(mut out, table.view_of(), "IHDR", ihdr.view_of())
+    // Scanlines: each row is filter byte 0 + width*3 RGB bytes.
+    let stride = w * 3
+    let raw = std.bytes.Bytes.with_capacity(h * (stride + 1))
+    let y: u64 = 0
+    while y < h {
+        raw.push_byte(0)
+        let row_start = y * stride
+        raw.push_bytes(img.pixels[row_start..row_start + stride])
+        y += 1
+    }
+    let idat = zlib_stored(raw.view_of())
+    push_chunk(mut out, table.view_of(), "IDAT", idat.view_of())
+    let empty: [u8; 0] = []
+    push_chunk(mut out, table.view_of(), "IEND", empty)
+    out.into_vec()
+}
+
+// ----------------------------------------------------------------------------
+// tests
+// ----------------------------------------------------------------------------
+
+test "ppm2png checksum vectors" {
+    assert bframes.tools.ppm2png.crc32(b"123456789") == 0xCBF43926
+    assert bframes.tools.ppm2png.crc32(b"") == 0
+    assert bframes.tools.ppm2png.crc32(b"IEND") == 0xAE426082
+    assert bframes.tools.ppm2png.adler32(b"Wikipedia") == 0x11E60398
+    assert bframes.tools.ppm2png.adler32(b"") == 1
+    assert bframes.tools.ppm2png.adler32(b"abc") == 0x024D0127
+}
+
+test "ppm2png parses P6 files with comments and CRLF" {
+    let data: [u8; 24] = b"P6\n# tiny\n2 1\n255\n\x01\x02\x03\x04\x05\x06"
+    let img = bframes.tools.ppm2png.parse_ppm(data)?
+    assert img.width == 2 && img.height == 1
+    assert img.pixels.len() == 6
+    assert img.pixels[0] == 1 && img.pixels[2] == 3 && img.pixels[3] == 4 && img.pixels[5] == 6
+    // CRLF after the header maxval is a single separator.
+    let crlf: [u8; 20] = b"P6\r\n1 2\r\n255\r\n\x09\x08\x07\x06\x05\x04"
+    let img2 = bframes.tools.ppm2png.parse_ppm(crlf)?
+    assert img2.width == 1 && img2.height == 2 && img2.pixels[0] == 9 && img2.pixels[5] == 4
+}
+
+test "ppm2png rejects malformed PPM without trapping" {
+    let e1 = try { let _ = bframes.tools.ppm2png.parse_ppm(b"")?; false } catch { bframes.tools.ppm2png.PpmError { .. } => true }
+    assert e1
+    let e2 = try { let _ = bframes.tools.ppm2png.parse_ppm(b"P3\n1 1\n255\n1 2 3")?; false } catch { bframes.tools.ppm2png.PpmError { .. } => true }
+    assert e2
+    let e3 = try { let _ = bframes.tools.ppm2png.parse_ppm(b"P6\n0 1\n255\n")?; false } catch { bframes.tools.ppm2png.PpmError { .. } => true }
+    assert e3
+    let e4 = try { let _ = bframes.tools.ppm2png.parse_ppm(b"P6\n1 1\n100\nabc")?; false } catch { bframes.tools.ppm2png.PpmError { .. } => true }
+    assert e4
+    let e5 = try { let _ = bframes.tools.ppm2png.parse_ppm(b"P6\n2 2\n255\nshort")?; false } catch { bframes.tools.ppm2png.PpmError { .. } => true }
+    assert e5
+    let e6 = try { let _ = bframes.tools.ppm2png.parse_ppm(b"P6\nabc 1\n255\n")?; false } catch { bframes.tools.ppm2png.PpmError { .. } => true }
+    assert e6
+}
+
+test "ppm2png nearest scaling and PNG structure" {
+    let px: Vec<u8> = [10, 20, 30, 40, 50, 60]
+    let img = bframes.tools.ppm2png.PpmImage { width: 2, height: 1, pixels: px }
+    let big = bframes.tools.ppm2png.scale_nearest(img, 2)
+    assert big.width == 4 && big.height == 2
+    assert big.pixels.len() == 24
+    // top-left 2x2 block is the first pixel (10,20,30)
+    assert big.pixels[0] == 10 && big.pixels[3] == 10 && big.pixels[12] == 10
+    assert big.pixels[6] == 40 && big.pixels[21] == 40 && big.pixels[23] == 60
+    // scale 1 and 0 are identity (same dimensions)
+    let one = bframes.tools.ppm2png.scale_nearest(img, 1)
+    assert one.width == 2 && one.height == 1
+
+    let png = bframes.tools.ppm2png.encode_png(img)
+    assert png.len() > 60
+    assert png[0] == 0x89 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G'
+    assert png[4] == 0x0D && png[5] == 0x0A && png[6] == 0x1A && png[7] == 0x0A
+    // IHDR length 13, type IHDR, width 2, height 1, bit depth 8, colour type 2
+    assert png[8] == 0 && png[11] == 13
+    assert png[12] == 'I' && png[13] == 'H' && png[14] == 'D' && png[15] == 'R'
+    assert png[16] == 0 && png[19] == 2
+    assert png[20] == 0 && png[23] == 1
+    assert png[24] == 8 && png[25] == 2 && png[26] == 0 && png[27] == 0 && png[28] == 0
+    // CRC of IHDR recomputed matches the stored big-endian value.
+    let ihdr_crc = bframes.tools.ppm2png.crc32(png[12..29])
+    assert ((png[29].to_u64() << 24) | (png[30].to_u64() << 16) | (png[31].to_u64() << 8) | png[32].to_u64()) == ihdr_crc.to_u64()
+    // The file ends with IEND + its fixed CRC AE426082.
+    let n = png.len()
+    assert png[n - 8] == 'I' && png[n - 7] == 'E' && png[n - 6] == 'N' && png[n - 5] == 'D'
+    assert png[n - 4] == 0xAE && png[n - 3] == 0x42 && png[n - 2] == 0x60 && png[n - 1] == 0x82
+}
+
+test "ppm2png zlib stored stream header, block length and adler" {
+    let z = bframes.tools.ppm2png.zlib_stored(b"\x00\x01\x02\x03")
+    assert z.len() == 2 + 5 + 4 + 4
+    assert z[0] == 0x78 && z[1] == 0x01
+    assert z[2] == 0x01  // final stored block
+    assert z[3] == 4 && z[4] == 0 && z[5] == 0xFB && z[6] == 0xFF  // LEN=4, NLEN=~4
+    assert z[7] == 0x00 && z[10] == 0x03
+    // empty data still produces one final empty stored block
+    let e = bframes.tools.ppm2png.zlib_stored(b"")
+    assert e.len() == 2 + 5 + 4
+    assert e[2] == 0x01 && e[3] == 0 && e[4] == 0 && e[5] == 0xFF && e[6] == 0xFF
+}
+
+test "ppm2png refuses oversized nonsense without trapping" {
+    // A header claiming huge dimensions must fail cleanly, never trap.
+    let huge = try { let _i = bframes.tools.ppm2png.parse_ppm(b"P6\n99999999 99999999\n255\n")?; false } catch { bframes.tools.ppm2png.PpmError { .. } => true }
+    assert huge
+    // Zero-size image still encodes a structurally valid PNG (IHDR 0x0).
+    let empty: Vec<u8> = []
+    let png = bframes.tools.ppm2png.encode_png(bframes.tools.ppm2png.PpmImage { width: 0, height: 0, pixels: empty })
+    assert png.len() == 8 + 25 + (12 + 11) + 12
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "bframes"
+    version: "0.1.0"
+    entry: "bframes.cli.main"
+}

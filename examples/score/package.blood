@@ -1,0 +1,6 @@
+Package {
+    name: "launch_score"
+    version: "0.1.0"
+    entry: "launch_score.main"
+    deps: [Dep { name: "bframes", source: .Path { path: "../.." } }]
+}

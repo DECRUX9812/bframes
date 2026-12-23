@@ -1,0 +1,6 @@
+Package {
+    name: "features"
+    version: "0.1.0"
+    entry: "features.main"
+    deps: [Dep { name: "bframes", source: .Path { path: "../.." } }]
+}

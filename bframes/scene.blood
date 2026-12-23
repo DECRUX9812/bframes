@@ -1,0 +1,225 @@
+namespace bframes.scene
+
+// ============================================================================
+// bframes.scene — declarative scene tree.
+//
+// PUBLIC API
+//   enum Cmd { Move {x,y}, Line {x,y}, Quad {cx,cy,x,y}, Cubic {c1x,c1y,c2x,c2y,x,y}, Close }
+//   enum Kind { Group(Vec<Node>), Rect {w,h,rx}, Circle {r}, Ellipse {rx,ry},
+//               Line {x2,y2}, Poly {pts}, Path {cmds}, Text {s,font,size,align,tracking} }
+//   struct ClipRect { x, y, w, h }
+//   struct Node { kind, transform, paint, stroke, stroke_width, alpha, clip, children }
+//   constructors: rect, round_rect, circle, ellipse, line, poly, path, text, group
+//   path helpers: move_to, line_to, quad_to, cubic_to, close_path
+//   modifiers: fill, stroke, opacity, at, moved, rotated, scaled, with_font, aligned,
+//              tracked, clipped, rounded
+//
+// Node geometry is local; `transform` maps it to parent space. alpha is clamped to
+// 0..1 (NaN -> 0, invisible). Negative / zero sizes are kept (the renderer draws
+// nothing for them). rounded() clamps negative/NaN radii to 0.
+// ============================================================================
+
+@derive(Copy)
+pub enum Cmd {
+    Move { x: f64, y: f64 }
+    Line { x: f64, y: f64 }
+    Quad { cx: f64, cy: f64, x: f64, y: f64 }
+    Cubic { c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64 }
+    Close
+}
+
+pub enum Kind {
+    Group(Vec<Node>)
+    Rect { w: f64, h: f64, rx: f64 }
+    Circle { r: f64 }
+    Ellipse { rx: f64, ry: f64 }
+    Line { x2: f64, y2: f64 }
+    Poly { pts: Vec<f64> }
+    Path { cmds: Vec<Cmd> }
+    Text { s: str, font: u64, size: f64, align: bframes.geom.Align, tracking: f64 }
+}
+
+@derive(Copy)
+pub struct ClipRect {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+// A node in the scene tree. Geometry is in local coordinates; `transform` places it.
+// `alpha` (0..1) multiplies the opacity of the node's own paint and of its children.
+// Coordinates: origin top-left, x right, y down, pixels at 1x canvas resolution.
+pub struct Node {
+    pub kind: Kind
+    pub transform: bframes.geom.Transform
+    pub paint: Option<bframes.canvas.Paint>
+    pub stroke: Option<bframes.color.Color>
+    pub stroke_width: f64
+    pub alpha: f64
+    pub clip: Option<ClipRect>
+    pub children: Vec<Node>
+}
+
+// --- constructors -----------------------------------------------------------
+// rect/round_rect: (x, y) is the top-left corner, w/h the size.
+// circle/ellipse: (cx, cy) is the centre.
+// line: from (x1, y1) to (x2, y2), stroke only, width in px, round caps.
+// poly: closed polygon, flat [x0, y0, x1, y1, ...] in canvas coordinates.
+// path: filled path built from Cmd values in canvas coordinates (flattened curves).
+// text: (x, y) anchors the baseline; align Left|Center|Right; font index 0; tracking 0.
+
+pub fn rect(x: f64, y: f64, w: f64, h: f64, col: bframes.color.Color) -> Node {
+    Node { kind: Kind.Rect { w: w, h: h, rx: 0.0 }, transform: bframes.geom.translate(x, y), paint: Option.Some(bframes.canvas.Paint.Solid(col)), stroke: Option.None, stroke_width: 0.0, alpha: 1.0, clip: Option.None, children: [] }
+}
+
+pub fn round_rect(x: f64, y: f64, w: f64, h: f64, rx: f64, col: bframes.color.Color) -> Node {
+    Node { kind: Kind.Rect { w: w, h: h, rx: rx }, transform: bframes.geom.translate(x, y), paint: Option.Some(bframes.canvas.Paint.Solid(col)), stroke: Option.None, stroke_width: 0.0, alpha: 1.0, clip: Option.None, children: [] }
+}
+
+pub fn circle(cx: f64, cy: f64, r: f64, col: bframes.color.Color) -> Node {
+    Node { kind: Kind.Circle { r: r }, transform: bframes.geom.translate(cx, cy), paint: Option.Some(bframes.canvas.Paint.Solid(col)), stroke: Option.None, stroke_width: 0.0, alpha: 1.0, clip: Option.None, children: [] }
+}
+
+pub fn ellipse(cx: f64, cy: f64, rx: f64, ry: f64, col: bframes.color.Color) -> Node {
+    Node { kind: Kind.Ellipse { rx: rx, ry: ry }, transform: bframes.geom.translate(cx, cy), paint: Option.Some(bframes.canvas.Paint.Solid(col)), stroke: Option.None, stroke_width: 0.0, alpha: 1.0, clip: Option.None, children: [] }
+}
+
+pub fn line(x1: f64, y1: f64, x2: f64, y2: f64, width: f64, col: bframes.color.Color) -> Node {
+    Node { kind: Kind.Line { x2: x2 - x1, y2: y2 - y1 }, transform: bframes.geom.translate(x1, y1), paint: Option.None, stroke: Option.Some(col), stroke_width: width, alpha: 1.0, clip: Option.None, children: [] }
+}
+
+pub fn poly(pts: Vec<f64>, col: bframes.color.Color) -> Node {
+    Node { kind: Kind.Poly { pts: pts.clone() }, transform: bframes.geom.identity(), paint: Option.Some(bframes.canvas.Paint.Solid(col)), stroke: Option.None, stroke_width: 0.0, alpha: 1.0, clip: Option.None, children: [] }
+}
+
+pub fn path(cmds: Vec<Cmd>, col: bframes.color.Color) -> Node {
+    Node { kind: Kind.Path { cmds: cmds.clone() }, transform: bframes.geom.identity(), paint: Option.Some(bframes.canvas.Paint.Solid(col)), stroke: Option.None, stroke_width: 0.0, alpha: 1.0, clip: Option.None, children: [] }
+}
+
+pub fn text(x: f64, y: f64, s: str, size: f64, col: bframes.color.Color) -> Node {
+    Node { kind: Kind.Text { s: s.clone(), font: 0, size: size, align: bframes.geom.Align.Left, tracking: 0.0 }, transform: bframes.geom.translate(x, y), paint: Option.Some(bframes.canvas.Paint.Solid(col)), stroke: Option.None, stroke_width: 0.0, alpha: 1.0, clip: Option.None, children: [] }
+}
+
+pub fn group(children: Vec<Node>) -> Node {
+    Node { kind: Kind.Group(children.clone()), transform: bframes.geom.identity(), paint: Option.None, stroke: Option.None, stroke_width: 0.0, alpha: 1.0, clip: Option.None, children: [] }
+}
+
+// Path command helpers.
+pub fn move_to(x: f64, y: f64) -> Cmd { Cmd.Move { x: x, y: y } }
+pub fn line_to(x: f64, y: f64) -> Cmd { Cmd.Line { x: x, y: y } }
+pub fn quad_to(cx: f64, cy: f64, x: f64, y: f64) -> Cmd { Cmd.Quad { cx: cx, cy: cy, x: x, y: y } }
+pub fn cubic_to(c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) -> Cmd { Cmd.Cubic { c1x: c1x, c1y: c1y, c2x: c2x, c2y: c2y, x: x, y: y } }
+pub fn close_path() -> Cmd { Cmd.Close }
+
+// --- internal helpers -------------------------------------------------------
+
+priv fn clamp01(x: f64) -> f64 {
+    if x != x { 0.0 } else if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+// --- modifiers (each returns a new node) ------------------------------------
+
+// Sets the fill paint. Works on rect, round_rect, circle, ellipse, poly, path, text.
+pub fn Node.fill(move n: Node, p: bframes.canvas.Paint) -> Node {
+    let x = n
+    x.paint = Option.Some(p)
+    x
+}
+
+// Adds or replaces the stroke (width in local units).
+pub fn Node.stroke(move n: Node, width: f64, col: bframes.color.Color) -> Node {
+    let x = n
+    x.stroke = Option.Some(col)
+    x.stroke_width = width
+    x
+}
+
+// Replaces the node's opacity (clamped 0..1; NaN -> 0).
+pub fn Node.opacity(move n: Node, a: f64) -> Node {
+    let x = n
+    x.alpha = clamp01(a)
+    x
+}
+
+// Replaces the node's local transform.
+pub fn Node.at(move n: Node, t: bframes.geom.Transform) -> Node {
+    let x = n
+    x.transform = t
+    x
+}
+
+// Appends a transform after the node's current placement: then(n.transform, t).
+pub fn Node.moved(move n: Node, dx: f64, dy: f64) -> Node {
+    let x = n
+    x.transform = bframes.geom.then(x.transform, bframes.geom.translate(dx, dy))
+    x
+}
+
+pub fn Node.rotated(move n: Node, deg: f64) -> Node {
+    let x = n
+    x.transform = bframes.geom.then(x.transform, bframes.geom.rotate(deg))
+    x
+}
+
+pub fn Node.scaled(move n: Node, sx: f64, sy: f64) -> Node {
+    let x = n
+    x.transform = bframes.geom.then(x.transform, bframes.geom.scale(sx, sy))
+    x
+}
+
+// Sets the font atlas index of a Text node (no-op on other kinds).
+pub fn Node.with_font(move n: Node, idx: u64) -> Node {
+    let x = n
+    match x.kind {
+        .Text { s, font, size, align, tracking } => {
+            x.kind = Kind.Text { s: s.clone(), font: idx, size: size, align: align, tracking: tracking }
+        }
+        _ => {}
+    }
+    x
+}
+
+// Sets the horizontal anchor of a Text node (no-op on other kinds).
+pub fn Node.aligned(move n: Node, a: bframes.geom.Align) -> Node {
+    let x = n
+    match x.kind {
+        .Text { s, font, size, align, tracking } => {
+            x.kind = Kind.Text { s: s.clone(), font: font, size: size, align: a, tracking: tracking }
+        }
+        _ => {}
+    }
+    x
+}
+
+// Sets the letter tracking (local units) of a Text node (no-op on other kinds).
+pub fn Node.tracked(move n: Node, tr: f64) -> Node {
+    let x = n
+    match x.kind {
+        .Text { s, font, size, align, tracking } => {
+            x.kind = Kind.Text { s: s.clone(), font: font, size: size, align: align, tracking: tr }
+        }
+        _ => {}
+    }
+    x
+}
+
+// Clips this node and its children to a rectangle in this node's local coordinates.
+pub fn Node.clipped(move n: Node, x: f64, y: f64, w: f64, h: f64) -> Node {
+    let m = n
+    m.clip = Option.Some(ClipRect { x: x, y: y, w: w, h: h })
+    m
+}
+
+// Sets the corner radius of a Rect node (no-op on other kinds; negative/NaN -> 0).
+pub fn Node.rounded(move n: Node, rx: f64) -> Node {
+    let x = n
+    let r = if rx > 0.0 { rx } else { 0.0 }
+    match x.kind {
+        .Rect { w, h, rx: old } => {
+            x.kind = Kind.Rect { w: w, h: h, rx: r }
+        }
+        _ => {}
+    }
+    x
+}

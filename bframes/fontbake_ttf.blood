@@ -1,0 +1,612 @@
+namespace bframes.fontbake_ttf
+
+// Pure-Blood TrueType parser for the bframes font baker (see docs/bfont.md).
+//
+// Supports the subset of TrueType needed to bake Latin text without any
+// external dependency: the sfnt table directory, head, hhea, maxp, hmtx, cmap
+// format 4, loca and glyf simple glyphs (quadratic outlines, flags with repeat
+// and short x/y deltas). Composite glyphs are reported (`composite = true`) and
+// skipped by the baker; everything is bounds-checked and never traps on
+// corrupt input (malformed data reads as zero / invalid).
+//
+// PUBLIC API
+//   pub struct TtfInfo { ok, units_per_em, ascent, descent, line_gap, neg_line_gap,
+//                        num_glyphs, index_to_loc, num_h_metrics,
+//                        hmtx_off, hmtx_len, loca_off, loca_len, glyf_off, glyf_len,
+//                        cmap_off, cmap_len, cmap4_off, cmap4_len }
+//   pub struct TtfOutline { segs: Vec<f64>, x0, y0, x1, y1, valid, composite, empty }
+//   pub fn parse_tables(d: [u8]) -> TtfInfo
+//   pub fn cmap_lookup(d: [u8], info: TtfInfo, cp: u64) -> Option<u64>
+//   pub fn advance_em(d: [u8], info: TtfInfo, gid: u64) -> f64
+//   pub fn glyph_outline(d: [u8], info: TtfInfo, gid: u64) -> TtfOutline
+//   pub fn find_table(d: [u8], tag: str) -> Option<(u64, u64)>
+//   pub fn u8_at / u16_be / i16_be / u32_be
+
+const FLAT_TOL: f64 = 0.0002
+
+@derive(Copy)
+pub struct TtfInfo {
+    pub ok: bool
+    pub units_per_em: f64
+    pub ascent: f64
+    pub descent: f64
+    pub line_gap: f64
+    pub neg_line_gap: f64
+    pub num_glyphs: u64
+    pub index_to_loc: u64
+    pub num_h_metrics: u64
+    pub hmtx_off: u64
+    pub hmtx_len: u64
+    pub loca_off: u64
+    pub loca_len: u64
+    pub glyf_off: u64
+    pub glyf_len: u64
+    pub cmap_off: u64
+    pub cmap_len: u64
+    pub cmap4_off: u64
+    pub cmap4_len: u64
+}
+
+pub struct TtfOutline {
+    pub segs: Vec<f64>
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    pub valid: bool
+    pub composite: bool
+    pub empty: bool
+}
+
+pub fn u8_at(d: [u8], o: u64) -> u8 {
+    if o < d.len() { d[o] } else { 0 }
+}
+
+pub fn u16_be(d: [u8], o: u64) -> u64 {
+    let hi = u8_at(d, o).to_u64()
+    let lo = u8_at(d, o + 1).to_u64()
+    (hi << 8) | lo
+}
+
+pub fn i16_be(d: [u8], o: u64) -> i64 {
+    let v = u16_be(d, o).to_i64()
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+pub fn u32_be(d: [u8], o: u64) -> u64 {
+    let b0 = u8_at(d, o).to_u64()
+    let b1 = u8_at(d, o + 1).to_u64()
+    let b2 = u8_at(d, o + 2).to_u64()
+    let b3 = u8_at(d, o + 3).to_u64()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+priv fn tag_eq(d: [u8], o: u64, tag: str) -> bool {
+    if o + 4 > d.len() || tag.len() != 4 { return false }
+    d[o] == tag.byte(0) && d[o + 1] == tag.byte(1) && d[o + 2] == tag.byte(2) && d[o + 3] == tag.byte(3)
+}
+
+pub fn find_table(d: [u8], tag: str) -> Option<(u64, u64)> {
+    if d.len() < 12 { return .None }
+    let n = u16_be(d, 4)
+    let i: u64 = 0
+    let found = .None
+    while i < n && i < 256 {
+        let rec = 12 + i * 16
+        if rec + 16 > d.len() { break }
+        if tag_eq(d, rec, tag) {
+            let off = u32_be(d, rec + 8)
+            let len = u32_be(d, rec + 12)
+            let off_c = if off > d.len() { d.len() } else { off }
+            let max_len = d.len() - off_c
+            let len_c = if len > max_len { max_len } else { len }
+            found = .Some((off_c, len_c))
+            break
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn find_cmap4(d: [u8], cmap_off: u64, cmap_len: u64) -> (u64, u64) {
+    if cmap_off == 0 || cmap_len < 4 || d.len() < 4 { return (0, 0) }
+    let n = u16_be(d, cmap_off + 2)
+    let best_off: u64 = 0
+    let best_len: u64 = 0
+    let best_score: u64 = 0
+    let i: u64 = 0
+    while i < n && i < 256 {
+        let rec = cmap_off + 4 + i * 8
+        if rec + 8 > cmap_off + cmap_len || rec + 8 > d.len() { break }
+        let plat = u16_be(d, rec)
+        let enc = u16_be(d, rec + 2)
+        let rel = u32_be(d, rec + 4)
+        let abs = cmap_off + rel
+        if abs + 4 <= d.len() {
+            let fmt = u16_be(d, abs)
+            if fmt == 4 {
+                let slen = u16_be(d, abs + 2)
+                let score: u64 = 1
+                if plat == 3 && enc == 1 { score = 4 } else if plat == 0 { score = 3 } else if plat == 3 { score = 2 }
+                if score > best_score {
+                    best_score = score
+                    best_off = abs
+                    best_len = if slen == 0 { 0 } else { slen }
+                }
+            }
+        }
+        i += 1
+    }
+    (best_off, best_len)
+}
+
+pub fn parse_tables(d: [u8]) -> TtfInfo {
+    let info = TtfInfo {
+        ok: false,
+        units_per_em: 0.0,
+        ascent: 0.0,
+        descent: 0.0,
+        line_gap: 0.0,
+        neg_line_gap: 0.0,
+        num_glyphs: 0,
+        index_to_loc: 0,
+        num_h_metrics: 0,
+        hmtx_off: 0,
+        hmtx_len: 0,
+        loca_off: 0,
+        loca_len: 0,
+        glyf_off: 0,
+        glyf_len: 0,
+        cmap_off: 0,
+        cmap_len: 0,
+        cmap4_off: 0,
+        cmap4_len: 0,
+    }
+    if d.len() < 12 { return info }
+    let sfnt = u32_be(d, 0)
+    // 0x00010000 TrueType, 'true' (0x74727565), 'ttcf' not supported (collection).
+    if sfnt != 0x00010000 && sfnt != 0x74727565 { return info }
+
+    let head = find_table(d, "head")
+    let hhea = find_table(d, "hhea")
+    let maxp = find_table(d, "maxp")
+    let hmtx = find_table(d, "hmtx")
+    let loca = find_table(d, "loca")
+    let glyf = find_table(d, "glyf")
+    let cmap = find_table(d, "cmap")
+
+    let head_off: u64 = 0
+    let have_head = false
+    if head is .Some(t) { head_off = t.0; have_head = true }
+    let hhea_off: u64 = 0
+    let have_hhea = false
+    if hhea is .Some(t) { hhea_off = t.0; have_hhea = true }
+    let maxp_off: u64 = 0
+    let have_maxp = false
+    if maxp is .Some(t) { maxp_off = t.0; have_maxp = true }
+    if hmtx is .Some(t) { info.hmtx_off = t.0; info.hmtx_len = t.1 }
+    if loca is .Some(t) { info.loca_off = t.0; info.loca_len = t.1 }
+    if glyf is .Some(t) { info.glyf_off = t.0; info.glyf_len = t.1 }
+    if cmap is .Some(t) { info.cmap_off = t.0; info.cmap_len = t.1 }
+
+    if !have_head || !have_hhea || !have_maxp || info.hmtx_off == 0 || info.loca_off == 0 || info.glyf_off == 0 || info.cmap_off == 0 {
+        return info
+    }
+
+    let upm = u16_be(d, head_off + 18)
+    if upm == 0 { return info }
+    let upmf = upm.to_f64()
+    let ilf = i16_be(d, head_off + 50)
+    info.index_to_loc = if ilf != 0 { 1 } else { 0 }
+    info.units_per_em = upmf
+
+    let asc_px = i16_be(d, hhea_off + 4)
+    let desc_px = i16_be(d, hhea_off + 6)
+    let gap_px = i16_be(d, hhea_off + 8)
+    info.num_h_metrics = u16_be(d, hhea_off + 34)
+    let asc = asc_px.to_f64() / upmf
+    if asc < 0.0 { asc = 0.0 }
+    let desc = (0.0 - desc_px.to_f64()) / upmf
+    if desc < 0.0 { desc = 0.0 }
+    info.ascent = asc
+    info.descent = desc
+    info.line_gap = gap_px.to_f64() / upmf
+    info.neg_line_gap = gap_px.to_f64() / upmf
+
+    info.num_glyphs = u16_be(d, maxp_off + 4)
+    if info.num_glyphs == 0 || info.num_h_metrics == 0 { return info }
+
+    let cm4 = find_cmap4(d, info.cmap_off, info.cmap_len)
+    info.cmap4_off = cm4.0
+    info.cmap4_len = cm4.1
+    if info.cmap4_off == 0 { return info }
+    info.ok = true
+    info
+}
+
+priv fn wrap16(v: i64) -> i64 {
+    let m = v % 65536
+    if m < 0 { m + 65536 } else { m }
+}
+
+pub fn cmap_lookup(d: [u8], info: TtfInfo, cp: u64) -> Option<u64> {
+    if !info.ok || info.cmap4_off == 0 || cp > 65535 { return .None }
+    let base = info.cmap4_off
+    let seg2 = u16_be(d, base + 6)
+    if seg2 < 2 || seg2 > 65534 || seg2 % 2 != 0 { return .None }
+    let seg = seg2 / 2
+    let ends = base + 14
+    let starts = ends + seg2 + 2
+    let deltas = starts + seg2
+    let ranges = deltas + seg2
+    if ranges + seg2 > d.len() { return .None }
+    if info.cmap4_len > 0 && ranges + seg2 > base + info.cmap4_len { return .None }
+
+    let idx: u64 = 0
+    let found: i64 = -1
+    while idx < seg {
+        let e = u16_be(d, ends + idx * 2)
+        if e >= cp {
+            found = idx.to_i64()
+            break
+        }
+        idx += 1
+    }
+    if found < 0 { return .None }
+    let i = found.to_u64()
+    let sc = u16_be(d, starts + i * 2)
+    if cp < sc { return .None }
+    let dc = i16_be(d, deltas + i * 2)
+    let ro = u16_be(d, ranges + i * 2)
+    let gid_i: i64 = if ro == 0 {
+        wrap16(cp.to_i64() + dc)
+    } else {
+        let addr = ranges + i * 2 + ro + (cp - sc) * 2
+        let g = u16_be(d, addr)
+        if g == 0 { return .None }
+        wrap16(g.to_i64() + dc)
+    }
+    if gid_i <= 0 { return .None }
+    let gid = gid_i.to_u64()
+    if gid >= info.num_glyphs { return .None }
+    .Some(gid)
+}
+
+pub fn advance_em(d: [u8], info: TtfInfo, gid: u64) -> f64 {
+    if !info.ok || info.num_h_metrics == 0 || info.units_per_em <= 0.0 { return 0.0 }
+    let idx = gid
+    if idx >= info.num_h_metrics { idx = info.num_h_metrics - 1 }
+    let off = info.hmtx_off + idx * 4
+    if off + 2 > info.hmtx_off + info.hmtx_len || off + 2 > d.len() { return 0.0 }
+    u16_be(d, off).to_f64() / info.units_per_em
+}
+
+priv fn push_seg(mut segs: Vec<f64>, ax: f64, ay: f64, bx: f64, by: f64) {
+    let dx = bx - ax
+    let dy = by - ay
+    if dx * dx + dy * dy < 1e-18 { return }
+    segs.push(ax)
+    segs.push(ay)
+    segs.push(bx)
+    segs.push(by)
+}
+
+priv fn emit_quad(mut segs: Vec<f64>, p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64) {
+    let dx = p0x - 2.0 * p1x + p2x
+    let dy = p0y - 2.0 * p1y + p2y
+    let dev = std.f64.sqrt(dx * dx + dy * dy) * 0.25
+    let nf = std.f64.ceil(std.f64.sqrt(dev / FLAT_TOL))
+    let n: u64 = if nf > 64.0 { 64 } else if nf > 1.0 { nf.to_u64() } else { 1 }
+    let nn = n.to_f64()
+    let px = p0x
+    let py = p0y
+    for k in 1..=n {
+        let t = k.to_f64() / nn
+        let u = 1.0 - t
+        let qx = u * u * p0x + 2.0 * t * u * p1x + t * t * p2x
+        let qy = u * u * p0y + 2.0 * t * u * p1y + t * t * p2y
+        push_seg(mut segs, px, py, qx, qy)
+        px = qx
+        py = qy
+    }
+}
+
+priv fn invalid_outline() -> TtfOutline {
+    TtfOutline {
+        segs: [],
+        x0: 0.0,
+        y0: 0.0,
+        x1: 0.0,
+        y1: 0.0,
+        valid: false,
+        composite: false,
+        empty: false,
+    }
+}
+
+priv fn empty_outline() -> TtfOutline {
+    TtfOutline {
+        segs: [],
+        x0: 0.0,
+        y0: 0.0,
+        x1: 0.0,
+        y1: 0.0,
+        valid: true,
+        composite: false,
+        empty: true,
+    }
+}
+
+pub fn glyph_outline(d: [u8], info: TtfInfo, gid: u64) -> TtfOutline {
+    if !info.ok || gid >= info.num_glyphs || info.units_per_em <= 0.0 {
+        return invalid_outline()
+    }
+    // loca[gid] .. loca[gid+1]
+    let p0: u64 = 0
+    let p1: u64 = 0
+    if info.index_to_loc == 0 {
+        let a = info.loca_off + gid * 2
+        let b = a + 2
+        if b + 2 > info.loca_off + info.loca_len || b + 2 > d.len() {
+            return invalid_outline()
+        }
+        p0 = u16_be(d, a) * 2
+        p1 = u16_be(d, b) * 2
+    } else {
+        let a = info.loca_off + gid * 4
+        let b = a + 4
+        if b + 4 > info.loca_off + info.loca_len || b + 4 > d.len() {
+            return invalid_outline()
+        }
+        p0 = u32_be(d, a)
+        p1 = u32_be(d, b)
+    }
+    if p1 == p0 { return empty_outline() }
+    if p1 < p0 { return invalid_outline() }
+    if p0 > info.glyf_len || p1 > info.glyf_len { return invalid_outline() }
+    let gs = info.glyf_off + p0
+    let ge = info.glyf_off + p1
+    if ge > d.len() || gs + 10 > ge { return invalid_outline() }
+
+    let nc_i = i16_be(d, gs)
+    if nc_i < 0 {
+        let o = empty_outline()
+        o.valid = false
+        o.empty = false
+        o.composite = true
+        return o
+    }
+    if nc_i == 0 { return empty_outline() }
+    let nc = nc_i.to_u64()
+    if nc > 4096 { return invalid_outline() }
+    let ends_base = gs + 10
+    if ends_base + nc * 2 + 2 > ge { return invalid_outline() }
+    let total_pts: u64 = 0
+    let prev_end: i64 = -1
+    let c: u64 = 0
+    while c < nc {
+        let e = u16_be(d, ends_base + c * 2).to_i64()
+        if e <= prev_end || e > 65535 { return invalid_outline() }
+        prev_end = e
+        c += 1
+    }
+    total_pts = prev_end.to_u64() + 1
+    if total_pts == 0 || total_pts > 65536 { return invalid_outline() }
+
+    let instr_pos = ends_base + nc * 2
+    let instr_len = u16_be(d, instr_pos)
+    let pos = instr_pos + 2 + instr_len
+    if pos > ge || pos > d.len() { return invalid_outline() }
+
+    // flags
+    let flags = Vec.with_capacity<u8>(total_pts)
+    let fi: u64 = 0
+    while fi < total_pts {
+        if pos >= ge || pos >= d.len() { return invalid_outline() }
+        let f = d[pos]
+        pos += 1
+        flags.push(f)
+        fi += 1
+        if f & 8 != 0 {
+            if pos >= ge || pos >= d.len() { return invalid_outline() }
+            let rep = d[pos].to_u64()
+            pos += 1
+            let r: u64 = 0
+            while r < rep && fi < total_pts {
+                flags.push(f)
+                fi += 1
+                r += 1
+            }
+            if r < rep { return invalid_outline() }
+        }
+    }
+
+    let upm = info.units_per_em
+
+    // x coordinates
+    let xs = Vec.with_capacity<f64>(total_pts)
+    let acc: i64 = 0
+    let i: u64 = 0
+    while i < total_pts {
+        let f = flags[i]
+        if f & 2 != 0 {
+            if pos >= ge || pos >= d.len() { return invalid_outline() }
+            let v = d[pos].to_i64()
+            pos += 1
+            if f & 16 != 0 { acc += v } else { acc -= v }
+        } else if f & 16 == 0 {
+            if pos + 2 > ge || pos + 2 > d.len() { return invalid_outline() }
+            acc += i16_be(d, pos)
+            pos += 2
+        }
+        xs.push(acc.to_f64() / upm)
+        i += 1
+    }
+
+    // y coordinates
+    let ys = Vec.with_capacity<f64>(total_pts)
+    acc = 0
+    i = 0
+    while i < total_pts {
+        let f = flags[i]
+        if f & 4 != 0 {
+            if pos >= ge || pos >= d.len() { return invalid_outline() }
+            let v = d[pos].to_i64()
+            pos += 1
+            if f & 32 != 0 { acc += v } else { acc -= v }
+        } else if f & 32 == 0 {
+            if pos + 2 > ge || pos + 2 > d.len() { return invalid_outline() }
+            acc += i16_be(d, pos)
+            pos += 2
+        }
+        ys.push(acc.to_f64() / upm)
+        i += 1
+    }
+
+    // contours -> flattened quadratic segments
+    let segs: Vec<f64> = []
+    let cs: u64 = 0
+    let ci: u64 = 0
+    while ci < nc {
+        let ce = u16_be(d, ends_base + ci * 2)
+        if ce < cs || ce >= total_pts { return invalid_outline() }
+        let n = ce - cs + 1
+        if n >= 2 {
+            let si: i64 = -1
+            let k: u64 = 0
+            while k < n {
+                if flags[cs + k] & 1 != 0 {
+                    si = k.to_i64()
+                    break
+                }
+                k += 1
+            }
+            if si >= 0 {
+                let s0 = si.to_u64()
+                let curx = xs[cs + s0]
+                let cury = ys[cs + s0]
+                let step: u64 = 1
+                while step <= n {
+                    let pidx = cs + (s0 + step) % n
+                    if flags[pidx] & 1 != 0 {
+                        push_seg(mut segs, curx, cury, xs[pidx], ys[pidx])
+                        curx = xs[pidx]
+                        cury = ys[pidx]
+                        step += 1
+                    } else {
+                        let jidx = if step < n { cs + (s0 + step + 1) % n } else { cs + s0 }
+                        if flags[jidx] & 1 != 0 {
+                            emit_quad(mut segs, curx, cury, xs[pidx], ys[pidx], xs[jidx], ys[jidx])
+                            curx = xs[jidx]
+                            cury = ys[jidx]
+                            step += 2
+                        } else {
+                            let mx = (xs[pidx] + xs[jidx]) * 0.5
+                            let my = (ys[pidx] + ys[jidx]) * 0.5
+                            emit_quad(mut segs, curx, cury, xs[pidx], ys[pidx], mx, my)
+                            curx = mx
+                            cury = my
+                            step += 1
+                        }
+                    }
+                }
+            } else {
+                // all off-curve: implied on-curve start is the midpoint of last and first
+                let lasti = cs + n - 1
+                let curx = (xs[lasti] + xs[cs]) * 0.5
+                let cury = (ys[lasti] + ys[cs]) * 0.5
+                let kk: u64 = 0
+                while kk < n {
+                    let ai = cs + kk
+                    let bi = cs + (kk + 1) % n
+                    let mx = (xs[ai] + xs[bi]) * 0.5
+                    let my = (ys[ai] + ys[bi]) * 0.5
+                    emit_quad(mut segs, curx, cury, xs[ai], ys[ai], mx, my)
+                    curx = mx
+                    cury = my
+                    kk += 1
+                }
+            }
+        }
+        cs = ce + 1
+        ci += 1
+    }
+
+    if segs.len() < 4 { return empty_outline() }
+    let x0 = segs[0]
+    let x1 = segs[0]
+    let y0 = segs[1]
+    let y1 = segs[1]
+    let k2: u64 = 0
+    while k2 < segs.len() {
+        let px = segs[k2]
+        let py = segs[k2 + 1]
+        if px < x0 { x0 = px }
+        if px > x1 { x1 = px }
+        if py < y0 { y0 = py }
+        if py > y1 { y1 = py }
+        k2 += 2
+    }
+    TtfOutline {
+        segs: segs,
+        x0: x0,
+        y0: y0,
+        x1: x1,
+        y1: y1,
+        valid: true,
+        composite: false,
+        empty: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+test "fontbake ttf byte readers" {
+    let d: [u8] = [0x12, 0x34, 0xFE, 0xFF, 0x80, 0x00, 0x00, 0x00]
+    assert u16_be(d, 0) == 0x1234
+    assert i16_be(d, 0) == 4660
+    assert i16_be(d, 2) == -257
+    assert u16_be(d, 4) == 0x8000
+    assert u32_be(d, 0) == 0x1234FEFF
+    assert u32_be(d, 4) == 0x80000000
+    // out-of-bounds reads are zero, never a trap
+    assert u8_at(d, 99) == 0
+    assert u16_be(d, 99) == 0
+    assert u32_be([], 0) == 0
+}
+
+test "fontbake ttf parse bad input" {
+    let empty: [u8] = []
+    assert !parse_tables(empty).ok
+    let junk: [u8] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    assert !parse_tables(junk).ok
+    let info = parse_tables(junk)
+    assert cmap_lookup(junk, info, 65) is .None
+    assert advance_em(junk, info, 1) == 0.0
+    assert !glyph_outline(junk, info, 0).valid
+}
+
+test "fontbake ttf anton tables" {
+    provide { std.sys.SystemFs } {
+        let data = try { std.sys.Fs.read("assets/fonts/anton.ttf")? } catch { std.sys.IoError { .. } => [] }
+        let d = data.view_of()
+        let info = parse_tables(d)
+        assert info.ok
+        assert info.units_per_em == 2048.0
+        assert info.num_glyphs == 283
+    assert info.num_h_metrics > 0
+    assert info.ascent > 1.0 && info.ascent < 1.3
+    assert info.descent > 0.25 && info.descent < 0.4
+        let gid_opt = cmap_lookup(d, info, 65)
+        let gid = gid_opt ?? 0
+        assert gid > 0
+        let adv = advance_em(d, info, gid)
+        assert adv > 0.2 && adv < 1.2
+        let o = glyph_outline(d, info, gid)
+        assert o.valid && !o.composite && !o.empty
+        assert o.segs.len() >= 4
+        assert o.x1 > o.x0 && o.y1 > o.y0
+    }
+}

@@ -1,0 +1,1129 @@
+namespace bframes.canvas
+
+// ============================================================================
+// bframes.canvas — RGB24 software rasteriser (pure Blood, no external deps).
+//
+// PUBLIC API
+//   structs: Canvas { pub w: u64, pub h: u64, pub px: std.bytes.Bytes }
+//            (plus a private clip stack field; do not construct Canvas fields
+//             directly — use canvas.new)
+//   structs/enums: LinearGrad, RadialGrad, Paint (Solid | Linear | Radial)
+//   fn new(w, h) -> Canvas
+//   fn fill(mut c, col)
+//   fn blend(mut c, x: i64, y: i64, col, coverage)
+//   fn fill_rect(mut c, x, y, w, h, paint)
+//   fn fill_round_rect(mut c, x, y, w, h, rx, paint)
+//   fn fill_circle(mut c, cx, cy, r, paint)
+//   fn fill_ellipse(mut c, cx, cy, rx, ry, paint)
+//   fn fill_polygon(mut c, pts: [f64], paint)
+//   fn stroke_polyline(mut c, pts: [f64], width, col, closed)
+//   fn push_clip(mut c, x, y, w, h) / fn pop_clip(mut c)
+//   fn write_ppm(c, path: str) needs { std.sys.Fs } fails { std.sys.IoError }
+//
+// Coordinates are continuous; pixel (i,j) covers [i,i+1)x[j,j+1) with centre
+// (i+0.5, j+0.5). Colours are straight RGBA in 0..1; blending is src-over in
+// sRGB byte space: out = round(dst*(1-a) + src*a), a = clamp01(col.a * cov).
+// ============================================================================
+
+@derive(Copy)
+pub struct LinearGrad {
+    pub x1: f64
+    pub y1: f64
+    pub x2: f64
+    pub y2: f64
+    pub from: bframes.color.Color
+    pub to: bframes.color.Color
+}
+
+@derive(Copy)
+pub struct RadialGrad {
+    pub cx: f64
+    pub cy: f64
+    pub r: f64
+    pub from: bframes.color.Color
+    pub to: bframes.color.Color
+}
+
+@derive(Copy)
+pub enum Paint {
+    Solid(bframes.color.Color)
+    Linear(LinearGrad)
+    Radial(RadialGrad)
+}
+
+@derive(Copy)
+priv struct ClipBox {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+}
+
+// RGB24 framebuffer, row-major, (y * w + x) * 3.
+pub struct Canvas {
+    pub w: u64
+    pub h: u64
+    pub px: std.bytes.Bytes
+    clips: Vec<ClipBox> = []
+}
+
+@derive(Copy)
+priv struct Shader {
+    kind: u64
+    r0: f64
+    g0: f64
+    b0: f64
+    a0: f64
+    r1: f64
+    g1: f64
+    b1: f64
+    a1: f64
+    kx: f64
+    ky: f64
+    k0: f64
+    cx: f64
+    cy: f64
+    rr: f64
+}
+
+// --- small safe numeric helpers ---------------------------------------------
+
+// Clamp to 0..1; NaN and anything not positive maps to 0.
+@inline
+priv fn c01(x: f64) -> f64 {
+    if !(x > 0.0) { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+@inline
+priv fn fmin(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+@inline
+priv fn fmax(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@inline
+priv fn imin(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+@inline
+priv fn imax(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+@inline
+priv fn ffloor_i(x: f64) -> i64 {
+    if !(x == x) { return 0 }
+    if x <= -1000000000000000.0 { return -1000000000000000 }
+    if x >= 1000000000000000.0 { return 1000000000000000 }
+    std.f64.floor(x).to_i64()
+}
+
+@inline
+priv fn fceil_i(x: f64) -> i64 {
+    if !(x == x) { return 0 }
+    if x <= -1000000000000000.0 { return -1000000000000000 }
+    if x >= 1000000000000000.0 { return 1000000000000000 }
+    std.f64.ceil(x).to_i64()
+}
+
+@inline
+priv fn finite_coord(x: f64) -> bool {
+    x == x && x > -1000000000000000.0 && x < 1000000000000000.0
+}
+
+@inline
+priv fn to_byte(v: f64) -> u8 {
+    let iv = (v + 0.5).to_i64()
+    if iv < 0 { 0u8 } else if iv > 255 { 255u8 } else { iv.to_u8() }
+}
+
+const MAX_DIM: u64 = 65536
+const MAX_PIXELS: u64 = 100000000
+
+@inline
+priv fn dims_ok(w: u64, h: u64) -> bool {
+    if w == 0 || h == 0 { return false }
+    if w > MAX_DIM || h > MAX_DIM { return false }
+    if w > MAX_PIXELS / h { return false }
+    true
+}
+
+@inline
+priv fn pad_finite(c: Canvas) -> bool {
+    if !dims_ok(c.w, c.h) { return false }
+    c.px.len() >= c.w * c.h * 3
+}
+
+@inline
+priv fn current_clip(c: Canvas) -> ClipBox {
+    let n = c.clips.len()
+    if n == 0 {
+        ClipBox { x0: 0.0, y0: 0.0, x1: c.w.to_f64(), y1: c.h.to_f64() }
+    } else {
+        c.clips[n - 1]
+    }
+}
+
+@inline
+priv fn is_clipped(c: Canvas, cb: ClipBox) -> bool {
+    cb.x0 > 0.0 || cb.y0 > 0.0 || cb.x1 < c.w.to_f64() || cb.y1 < c.h.to_f64()
+}
+
+@inline
+priv fn clip_ix0(c: Canvas, cb: ClipBox) -> i64 {
+    imax(0, ffloor_i(cb.x0))
+}
+
+@inline
+priv fn clip_ix1(c: Canvas, cb: ClipBox) -> i64 {
+    imin(c.w.to_i64(), fceil_i(cb.x1))
+}
+
+@inline
+priv fn clip_iy0(c: Canvas, cb: ClipBox) -> i64 {
+    imax(0, ffloor_i(cb.y0))
+}
+
+@inline
+priv fn clip_iy1(c: Canvas, cb: ClipBox) -> i64 {
+    imin(c.h.to_i64(), fceil_i(cb.y1))
+}
+
+// --- shader (pre-resolved Paint) ---------------------------------------------
+
+priv fn solid_shader(r: f64, g: f64, b: f64, a: f64) -> Shader {
+    Shader {
+        kind: 0
+        r0: c01(r) * 255.0
+        g0: c01(g) * 255.0
+        b0: c01(b) * 255.0
+        a0: c01(a)
+        r1: 0.0
+        g1: 0.0
+        b1: 0.0
+        a1: 0.0
+        kx: 0.0
+        ky: 0.0
+        k0: 0.0
+        cx: 0.0
+        cy: 0.0
+        rr: 0.0
+    }
+}
+
+priv fn shader_of(p: Paint) -> Shader {
+    match p {
+        .Solid(col) => solid_shader(col.r, col.g, col.b, col.a)
+        .Linear(g) => {
+            let r0 = c01(g.from.r) * 255.0
+            let g0 = c01(g.from.g) * 255.0
+            let b0 = c01(g.from.b) * 255.0
+            let a0 = c01(g.from.a)
+            let r1 = c01(g.to.r) * 255.0
+            let g1 = c01(g.to.g) * 255.0
+            let b1 = c01(g.to.b) * 255.0
+            let a1 = c01(g.to.a)
+            let dx = g.x2 - g.x1
+            let dy = g.y2 - g.y1
+            let len2 = dx * dx + dy * dy
+            if finite_coord(g.x1) && finite_coord(g.y1) && finite_coord(g.x2) && finite_coord(g.y2) && len2 > 1.0e-30 && len2 < 1.0e30 {
+                Shader {
+                    kind: 1
+                    r0: r0
+                    g0: g0
+                    b0: b0
+                    a0: a0
+                    r1: r1
+                    g1: g1
+                    b1: b1
+                    a1: a1
+                    kx: dx / len2
+                    ky: dy / len2
+                    k0: (0.0 - (g.x1 * dx + g.y1 * dy)) / len2
+                    cx: 0.0
+                    cy: 0.0
+                    rr: 0.0
+                }
+            } else {
+                // degenerate gradient: fall back to 'to'
+                solid_shader(g.to.r, g.to.g, g.to.b, g.to.a)
+            }
+        }
+        .Radial(g) => {
+            let r0 = c01(g.from.r) * 255.0
+            let g0 = c01(g.from.g) * 255.0
+            let b0 = c01(g.from.b) * 255.0
+            let a0 = c01(g.from.a)
+            let r1 = c01(g.to.r) * 255.0
+            let g1 = c01(g.to.g) * 255.0
+            let b1 = c01(g.to.b) * 255.0
+            let a1 = c01(g.to.a)
+            if finite_coord(g.cx) && finite_coord(g.cy) && finite_coord(g.r) && g.r > 0.0 && g.r < 1.0e30 {
+                Shader {
+                    kind: 2
+                    r0: r0
+                    g0: g0
+                    b0: b0
+                    a0: a0
+                    r1: r1
+                    g1: g1
+                    b1: b1
+                    a1: a1
+                    kx: 0.0
+                    ky: 0.0
+                    k0: 0.0
+                    cx: g.cx
+                    cy: g.cy
+                    rr: g.r
+                }
+            } else {
+                solid_shader(g.to.r, g.to.g, g.to.b, g.to.a)
+            }
+        }
+    }
+}
+
+// --- core per-pixel blend ----------------------------------------------------
+
+@inline
+priv fn blend_flat(mut c: Canvas, x: i64, y: i64, sr: f64, sg: f64, sb: f64, sa: f64, cov: f64, cb: ClipBox, clipped: bool) {
+    let mut_cov = cov
+    if clipped {
+        let fx = x.to_f64()
+        let fy = y.to_f64()
+        let hx = fmin(fx + 1.0, cb.x1) - fmax(fx, cb.x0)
+        let hy = fmin(fy + 1.0, cb.y1) - fmax(fy, cb.y0)
+        if !(hx > 0.0) || !(hy > 0.0) { return }
+        mut_cov = mut_cov * hx * hy
+    }
+    let covc = c01(mut_cov)
+    if !(covc > 0.0) { return }
+    let aa = c01(sa * covc)
+    if !(aa > 0.0) { return }
+    let o = (y.to_u64() * c.w + x.to_u64()) * 3
+    let one_minus = 1.0 - aa
+    let dr = c.px.byte(o).to_f64()
+    let dg = c.px.byte(o + 1).to_f64()
+    let db = c.px.byte(o + 2).to_f64()
+    c.px.set(o, to_byte(dr * one_minus + sr * aa))
+    c.px.set(o + 1, to_byte(dg * one_minus + sg * aa))
+    c.px.set(o + 2, to_byte(db * one_minus + sb * aa))
+}
+
+// Blend shader `s` at pixel (x,y) with shape coverage `cov`; applies clip `cb`.
+@inline
+priv fn apply_cov(mut c: Canvas, x: i64, y: i64, s: Shader, cov: f64, cb: ClipBox, clipped: bool) {
+    let xf = x.to_f64() + 0.5
+    let yf = y.to_f64() + 0.5
+    let sr = 0.0
+    let sg = 0.0
+    let sb = 0.0
+    let sa = 0.0
+    if s.kind == 0 {
+        sr = s.r0
+        sg = s.g0
+        sb = s.b0
+        sa = s.a0
+    } else if s.kind == 1 {
+        let t = c01(s.k0 + xf * s.kx + yf * s.ky)
+        let u = 1.0 - t
+        sr = s.r0 * u + s.r1 * t
+        sg = s.g0 * u + s.g1 * t
+        sb = s.b0 * u + s.b1 * t
+        sa = s.a0 * u + s.a1 * t
+    } else {
+        let dx = xf - s.cx
+        let dy = yf - s.cy
+        let d = std.f64.sqrt(dx * dx + dy * dy)
+        let t = c01(d / s.rr)
+        let u = 1.0 - t
+        sr = s.r0 * u + s.r1 * t
+        sg = s.g0 * u + s.g1 * t
+        sb = s.b0 * u + s.b1 * t
+        sa = s.a0 * u + s.a1 * t
+    }
+    blend_flat(mut c, x, y, sr, sg, sb, sa, cov, cb, clipped)
+}
+
+// --- public API: canvas ------------------------------------------------------
+
+pub fn new(w: u64, h: u64) -> Canvas {
+    if w == 0 || h == 0 {
+        return Canvas { w: w, h: h, px: std.bytes.Bytes.new() }
+    }
+    if !dims_ok(w, h) {
+        return Canvas { w: w, h: h, px: std.bytes.Bytes.new() }
+    }
+    Canvas { w: w, h: h, px: std.bytes.Bytes.zeroed(w * h * 3) }
+}
+
+pub fn fill(mut c: Canvas, col: bframes.color.Color) {
+    if !pad_finite(c) { return }
+    let alpha = c01(col.a)
+    if !(alpha > 0.0) { return }
+    let cb = current_clip(c)
+    let clipped = is_clipped(c, cb)
+    let xs = clip_ix0(c, cb)
+    let xe = clip_ix1(c, cb)
+    let ys = clip_iy0(c, cb)
+    let ye = clip_iy1(c, cb)
+    if xs >= xe || ys >= ye { return }
+    if !clipped && alpha >= 1.0 {
+        let r8 = to_byte(c01(col.r) * 255.0)
+        let g8 = to_byte(c01(col.g) * 255.0)
+        let b8 = to_byte(c01(col.b) * 255.0)
+        let n = c.w * c.h
+        for k in 0..n {
+            let o = k * 3
+            c.px.set(o, r8)
+            c.px.set(o + 1, g8)
+            c.px.set(o + 2, b8)
+        }
+        return
+    }
+    if clipped {
+        let s = solid_shader(col.r, col.g, col.b, col.a)
+        for y in ys..ye {
+            for x in xs..xe {
+                apply_cov(mut c, x, y, s, 1.0, cb, clipped)
+            }
+        }
+        return
+    }
+    // unclipped translucent fill: tight inner loop
+    let sr = c01(col.r) * 255.0
+    let sg = c01(col.g) * 255.0
+    let sb = c01(col.b) * 255.0
+    let one_minus = 1.0 - alpha
+    let xcount = (xe - xs).to_u64()
+    for y in ys..ye {
+        let base = (y.to_u64() * c.w + xs.to_u64()) * 3
+        for k in 0..xcount {
+            let o = base + k * 3
+            let dr = c.px.byte(o).to_f64()
+            let dg = c.px.byte(o + 1).to_f64()
+            let db = c.px.byte(o + 2).to_f64()
+            c.px.set(o, to_byte(dr * one_minus + sr * alpha))
+            c.px.set(o + 1, to_byte(dg * one_minus + sg * alpha))
+            c.px.set(o + 2, to_byte(db * one_minus + sb * alpha))
+        }
+    }
+}
+
+pub fn blend(mut c: Canvas, x: i64, y: i64, col: bframes.color.Color, coverage: f64) {
+    if !pad_finite(c) { return }
+    if x < 0 || y < 0 { return }
+    let xu = x.to_u64()
+    let yu = y.to_u64()
+    if xu >= c.w || yu >= c.h { return }
+    let cov = c01(coverage)
+    if !(cov > 0.0) { return }
+    let cb = current_clip(c)
+    let clipped = is_clipped(c, cb)
+    let s = solid_shader(col.r, col.g, col.b, col.a)
+    apply_cov(mut c, x, y, s, cov, cb, clipped)
+}
+
+pub fn fill_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, paint: Paint) {
+    if !pad_finite(c) { return }
+    if !finite_coord(x) || !finite_coord(y) || !finite_coord(w) || !finite_coord(h) { return }
+    if !(w > 0.0) || !(h > 0.0) { return }
+    let x1 = x + w
+    let y1 = y + h
+    if !finite_coord(x1) || !finite_coord(y1) { return }
+    let cb = current_clip(c)
+    let clipped = is_clipped(c, cb)
+    let xs = imax(clip_ix0(c, cb), ffloor_i(x))
+    let xe = imin(clip_ix1(c, cb), fceil_i(x1))
+    let ys = imax(clip_iy0(c, cb), ffloor_i(y))
+    let ye = imin(clip_iy1(c, cb), fceil_i(y1))
+    if xs >= xe || ys >= ye { return }
+    let s = shader_of(paint)
+    if s.kind == 0 && s.a0 >= 1.0 && !clipped {
+        let fx0 = imax(xs, fceil_i(x))
+        let fx1 = imin(xe, ffloor_i(x1))
+        let fy0 = imax(ys, fceil_i(y))
+        let fy1 = imin(ye, ffloor_i(y1))
+        if fx0 < fx1 && fy0 < fy1 {
+            let r8 = to_byte(s.r0)
+            let g8 = to_byte(s.g0)
+            let b8 = to_byte(s.b0)
+            let cnt = (fx1 - fx0).to_u64()
+            for j in fy0..fy1 {
+                let o0 = (j.to_u64() * c.w + fx0.to_u64()) * 3
+                for k in 0..cnt {
+                    let o = o0 + k * 3
+                    c.px.set(o, r8)
+                    c.px.set(o + 1, g8)
+                    c.px.set(o + 2, b8)
+                }
+            }
+            // partial side columns on full interior rows
+            for j in fy0..fy1 {
+                for i in xs..fx0 {
+                    let xf = i.to_f64()
+                    let xcov = c01(fmin(xf + 1.0, x1) - fmax(xf, x))
+                    if xcov > 0.0 {
+                        apply_cov(mut c, i, j, s, xcov, cb, clipped)
+                    }
+                }
+                for i in fx1..xe {
+                    let xf = i.to_f64()
+                    let xcov = c01(fmin(xf + 1.0, x1) - fmax(xf, x))
+                    if xcov > 0.0 {
+                        apply_cov(mut c, i, j, s, xcov, cb, clipped)
+                    }
+                }
+            }
+            // partial top/bottom rows
+            for j in ys..fy0 {
+                let yf = j.to_f64()
+                let ycov = c01(fmin(yf + 1.0, y1) - fmax(yf, y))
+                if ycov > 0.0 {
+                    for i in xs..xe {
+                        let xf = i.to_f64()
+                        let xcov = c01(fmin(xf + 1.0, x1) - fmax(xf, x))
+                        let cov = xcov * ycov
+                        if cov > 0.0 {
+                            apply_cov(mut c, i, j, s, cov, cb, clipped)
+                        }
+                    }
+                }
+            }
+            for j in fy1..ye {
+                let yf = j.to_f64()
+                let ycov = c01(fmin(yf + 1.0, y1) - fmax(yf, y))
+                if ycov > 0.0 {
+                    for i in xs..xe {
+                        let xf = i.to_f64()
+                        let xcov = c01(fmin(xf + 1.0, x1) - fmax(xf, x))
+                        let cov = xcov * ycov
+                        if cov > 0.0 {
+                            apply_cov(mut c, i, j, s, cov, cb, clipped)
+                        }
+                    }
+                }
+            }
+            return
+        }
+    }
+    if s.kind == 0 && !clipped {
+        let sa = s.a0
+        let om = 1.0 - sa
+        let sr = s.r0
+        let sg = s.g0
+        let sb = s.b0
+        let cr = sr * sa
+        let cg = sg * sa
+        let cbl = sb * sa
+        for j in ys..ye {
+            let yf = j.to_f64()
+            let ycov = c01(fmin(yf + 1.0, y1) - fmax(yf, y))
+            if ycov > 0.0 {
+                for i in xs..xe {
+                    let xf = i.to_f64()
+                    let xcov = c01(fmin(xf + 1.0, x1) - fmax(xf, x))
+                    let cov = xcov * ycov
+                    if cov >= 1.0 {
+                        let o = (j.to_u64() * c.w + i.to_u64()) * 3
+                        let dr = c.px.byte(o).to_f64()
+                        let dg = c.px.byte(o + 1).to_f64()
+                        let db = c.px.byte(o + 2).to_f64()
+                        c.px.set(o, to_byte(dr * om + cr))
+                        c.px.set(o + 1, to_byte(dg * om + cg))
+                        c.px.set(o + 2, to_byte(db * om + cbl))
+                    } else if cov > 0.0 {
+                        apply_cov(mut c, i, j, s, cov, cb, false)
+                    }
+                }
+            }
+        }
+        return
+    }
+    for j in ys..ye {
+        let yf = j.to_f64()
+        let ycov = c01(fmin(yf + 1.0, y1) - fmax(yf, y))
+        if ycov > 0.0 {
+            for i in xs..xe {
+                let xf = i.to_f64()
+                let xcov = c01(fmin(xf + 1.0, x1) - fmax(xf, x))
+                let cov = xcov * ycov
+                if cov > 0.0 {
+                    apply_cov(mut c, i, j, s, cov, cb, clipped)
+                }
+            }
+        }
+    }
+}
+
+pub fn fill_round_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, rx: f64, paint: Paint) {
+    if !pad_finite(c) { return }
+    if !finite_coord(x) || !finite_coord(y) || !finite_coord(w) || !finite_coord(h) { return }
+    if !(w > 0.0) || !(h > 0.0) { return }
+    let x1 = x + w
+    let y1 = y + h
+    if !finite_coord(x1) || !finite_coord(y1) { return }
+    let rmax = fmin(w, h) * 0.5
+    let r = if rx > 0.0 && rx == rx { fmin(rx, rmax) } else { 0.0 }
+    if !(r > 0.0) {
+        fill_rect(mut c, x, y, w, h, paint)
+        return
+    }
+    let cb = current_clip(c)
+    let clipped = is_clipped(c, cb)
+    let xs = imax(clip_ix0(c, cb), ffloor_i(x))
+    let xe = imin(clip_ix1(c, cb), fceil_i(x1))
+    let ys = imax(clip_iy0(c, cb), ffloor_i(y))
+    let ye = imin(clip_iy1(c, cb), fceil_i(y1))
+    if xs >= xe || ys >= ye { return }
+    let s = shader_of(paint)
+    let solid_fast = s.kind == 0 && !clipped
+    let fa = s.a0
+    let fom = 1.0 - fa
+    let fcr = s.r0 * fa
+    let fcg = s.g0 * fa
+    let fcb = s.b0 * fa
+    let hw = w * 0.5
+    let hh = h * 0.5
+    let cx = x + hw
+    let cy = y + hh
+    let inner_w = hw - r
+    let inner_h = hh - r
+    for j in ys..ye {
+        let py = j.to_f64() + 0.5
+        let ady = std.f64.abs(py - cy) - inner_h
+        let qy = if ady > 0.0 { ady } else { 0.0 }
+        for i in xs..xe {
+            let px = i.to_f64() + 0.5
+            let adx = std.f64.abs(px - cx) - inner_w
+            let qx = if adx > 0.0 { adx } else { 0.0 }
+            let mx = if adx > ady { adx } else { ady }
+            let inside = if mx < 0.0 { mx } else { 0.0 }
+            let dist = std.f64.sqrt(qx * qx + qy * qy) + inside - r
+            let cov = c01(0.5 - dist)
+            if cov >= 1.0 && solid_fast {
+                let o = (j.to_u64() * c.w + i.to_u64()) * 3
+                let dr = c.px.byte(o).to_f64()
+                let dg = c.px.byte(o + 1).to_f64()
+                let db = c.px.byte(o + 2).to_f64()
+                c.px.set(o, to_byte(dr * fom + fcr))
+                c.px.set(o + 1, to_byte(dg * fom + fcg))
+                c.px.set(o + 2, to_byte(db * fom + fcb))
+            } else if cov > 0.0 {
+                apply_cov(mut c, i, j, s, cov, cb, clipped)
+            }
+        }
+    }
+}
+
+// 4x4 supersampled coverage for small circles/ellipses.
+priv fn fill_ellipse_ss(mut c: Canvas, cx: f64, cy: f64, rx: f64, ry: f64, s: Shader, cb: ClipBox, clipped: bool) {
+    let xs = imax(clip_ix0(c, cb), ffloor_i(cx - rx))
+    let xe = imin(clip_ix1(c, cb), fceil_i(cx + rx))
+    let ys = imax(clip_iy0(c, cb), ffloor_i(cy - ry))
+    let ye = imin(clip_iy1(c, cb), fceil_i(cy + ry))
+    if xs >= xe || ys >= ye { return }
+    let irx2 = 1.0 / (rx * rx)
+    let iry2 = 1.0 / (ry * ry)
+    for j in ys..ye {
+        let py = j.to_f64()
+        for i in xs..xe {
+            let px = i.to_f64()
+            let cnt = 0i64
+            for sy in 0..4u64 {
+                let oy = py + (sy.to_f64() + 0.5) * 0.25 - cy
+                let oy2 = oy * oy * iry2
+                for sx in 0..4u64 {
+                    let ox = px + (sx.to_f64() + 0.5) * 0.25 - cx
+                    if ox * ox * irx2 + oy2 <= 1.0 {
+                        cnt += 1
+                    }
+                }
+            }
+            if cnt > 0 {
+                apply_cov(mut c, i, j, s, cnt.to_f64() / 16.0, cb, clipped)
+            }
+        }
+    }
+}
+
+priv fn fill_ellipse_core(mut c: Canvas, cx: f64, cy: f64, rx: f64, ry: f64, paint: Paint) {
+    if !pad_finite(c) { return }
+    if !finite_coord(cx) || !finite_coord(cy) || !finite_coord(rx) || !finite_coord(ry) { return }
+    if !(rx > 0.0) || !(ry > 0.0) { return }
+    let cb = current_clip(c)
+    let clipped = is_clipped(c, cb)
+    let s = shader_of(paint)
+    if fmin(rx, ry) < 1.5 {
+        fill_ellipse_ss(mut c, cx, cy, rx, ry, s, cb, clipped)
+        return
+    }
+    let xs = imax(clip_ix0(c, cb), ffloor_i(cx - rx))
+    let xe = imin(clip_ix1(c, cb), fceil_i(cx + rx))
+    let ys = imax(clip_iy0(c, cb), ffloor_i(cy - ry))
+    let ye = imin(clip_iy1(c, cb), fceil_i(cy + ry))
+    if xs >= xe || ys >= ye { return }
+    let irx = 1.0 / rx
+    let iry = 1.0 / ry
+    let irx2 = irx * irx
+    let iry2 = iry * iry
+    let minr = fmin(rx, ry)
+    let solid_fast = s.kind == 0 && !clipped
+    let fa = s.a0
+    let fom = 1.0 - fa
+    let fcr = s.r0 * fa
+    let fcg = s.g0 * fa
+    let fcb = s.b0 * fa
+    for j in ys..ye {
+        let dy = j.to_f64() + 0.5 - cy
+        let dyry = dy * iry
+        let dyry2 = dyry * dyry
+        let gdy = dy * iry2
+        for i in xs..xe {
+            let dx = i.to_f64() + 0.5 - cx
+            let dxrx = dx * irx
+            let q = dxrx * dxrx + dyry2
+            let g = std.f64.sqrt(q)
+            let dist = if g < 1.0e-9 {
+                0.0 - minr
+            } else {
+                let gdx = dx * irx2
+                let den = std.f64.sqrt(gdx * gdx + gdy * gdy)
+                if den < 1.0e-12 { 0.0 - minr } else { (g - 1.0) * g / den }
+            }
+            let cov = c01(0.5 - dist)
+            if cov >= 1.0 && solid_fast {
+                let o = (j.to_u64() * c.w + i.to_u64()) * 3
+                let dr = c.px.byte(o).to_f64()
+                let dg = c.px.byte(o + 1).to_f64()
+                let db = c.px.byte(o + 2).to_f64()
+                c.px.set(o, to_byte(dr * fom + fcr))
+                c.px.set(o + 1, to_byte(dg * fom + fcg))
+                c.px.set(o + 2, to_byte(db * fom + fcb))
+            } else if cov > 0.0 {
+                apply_cov(mut c, i, j, s, cov, cb, clipped)
+            }
+        }
+    }
+}
+
+pub fn fill_circle(mut c: Canvas, cx: f64, cy: f64, r: f64, paint: Paint) {
+    fill_ellipse_core(mut c, cx, cy, r, r, paint)
+}
+
+pub fn fill_ellipse(mut c: Canvas, cx: f64, cy: f64, rx: f64, ry: f64, paint: Paint) {
+    fill_ellipse_core(mut c, cx, cy, rx, ry, paint)
+}
+
+// --- polygon fill ------------------------------------------------------------
+
+priv fn add_span(mut cov: buf<f64>, xs: i64, xe: i64, a_in: f64, b_in: f64, wgt: f64) {
+    let af = xs.to_f64()
+    let bf = xe.to_f64()
+    let a = if a_in < af { af } else { a_in }
+    let b = if b_in > bf { bf } else { b_in }
+    if !(b > a) { return }
+    let fa = std.f64.floor(a)
+    let fb = std.f64.floor(b)
+    let ia = fa.to_i64()
+    let ib = fb.to_i64()
+    if ia == ib {
+        if ia >= xs && ia < xe {
+            let idx = (ia - xs).to_u64()
+            cov[idx] = cov[idx] + (b - a) * wgt
+        }
+    } else {
+        if ia >= xs && ia < xe {
+            let idx = (ia - xs).to_u64()
+            cov[idx] = cov[idx] + (fa + 1.0 - a) * wgt
+        }
+        let mid0 = imax(ia + 1, xs)
+        let mid1 = imin(ib, xe)
+        if mid0 < mid1 {
+            let step = wgt
+            for mi in mid0..mid1 {
+                let idx = (mi - xs).to_u64()
+                cov[idx] = cov[idx] + step
+            }
+        }
+        if ib >= xs && ib < xe {
+            let idx = (ib - xs).to_u64()
+            cov[idx] = cov[idx] + (b - fb) * wgt
+        }
+    }
+}
+
+pub fn fill_polygon(mut c: Canvas, pts: [f64], paint: Paint) {
+    if !pad_finite(c) { return }
+    let n = pts.len() / 2
+    if n < 3 { return }
+    // validate all used coordinates
+    for k in 0..(n * 2) {
+        if !finite_coord(pts[k]) { return }
+    }
+    // bounding box
+    let bxmin = pts[0]
+    let bxmax = pts[0]
+    let bymin = pts[1]
+    let bymax = pts[1]
+    for k in 1..n {
+        let vx = pts[k * 2]
+        let vy = pts[k * 2 + 1]
+        if vx < bxmin { bxmin = vx }
+        if vx > bxmax { bxmax = vx }
+        if vy < bymin { bymin = vy }
+        if vy > bymax { bymax = vy }
+    }
+    let cb = current_clip(c)
+    let clipped = is_clipped(c, cb)
+    let xs = imax(clip_ix0(c, cb), ffloor_i(bxmin))
+    let xe = imin(clip_ix1(c, cb), fceil_i(bxmax))
+    let ys = imax(clip_iy0(c, cb), ffloor_i(bymin))
+    let ye = imin(clip_iy1(c, cb), fceil_i(bymax))
+    if xs >= xe || ys >= ye { return }
+    let xw = (xe - xs).to_u64()
+    let cov: buf<f64> = std.buf.filled<f64>(xw, 0.0)
+    let cxs: buf<f64> = std.buf.filled<f64>(n, 0.0)
+    let cds: buf<i64> = std.buf.filled<i64>(n, 0i64)
+    let s = shader_of(paint)
+    let solid_fast = s.kind == 0 && !clipped
+    let fa = s.a0
+    let fom = 1.0 - fa
+    let fcr = s.r0 * fa
+    let fcg = s.g0 * fa
+    let fcb = s.b0 * fa
+    let sub = 8u64
+    let wgt = 1.0 / 8.0
+    for j in ys..ye {
+        let jf = j.to_f64()
+        for si in 0..xw {
+            cov[si] = 0.0
+        }
+        for k in 0..sub {
+            let y = jf + (k.to_f64() + 0.5) * 0.125
+            let cnt = 0u64
+            for e in 0..n {
+                let e0 = e * 2
+                let e1 = if e + 1 < n { e0 + 2 } else { 0 }
+                let y0 = pts[e0 + 1]
+                let y1 = pts[e1 + 1]
+                let up = y0 <= y && y1 > y
+                let dn = y1 <= y && y0 > y
+                if up || dn {
+                    let x0 = pts[e0]
+                    let x1 = pts[e1]
+                    let xx = x0 + (y - y0) * (x1 - x0) / (y1 - y0)
+                    cxs[cnt] = xx
+                    cds[cnt] = if y1 > y0 { 1i64 } else { 0i64 - 1i64 }
+                    cnt += 1
+                }
+            }
+            // insertion sort crossings by x
+            for a in 1..cnt {
+                let kx = cxs[a]
+                let kd = cds[a]
+                let mutp = a
+                while mutp > 0 && cxs[mutp - 1] > kx {
+                    cxs[mutp] = cxs[mutp - 1]
+                    cds[mutp] = cds[mutp - 1]
+                    mutp -= 1
+                }
+                cxs[mutp] = kx
+                cds[mutp] = kd
+            }
+            let wind = 0i64
+            let start = 0.0
+            for a in 0..cnt {
+                let was_zero = wind == 0
+                wind += cds[a]
+                if was_zero && wind != 0 {
+                    start = cxs[a]
+                } else if !was_zero && wind == 0 {
+                    add_span(mut cov, xs, xe, start, cxs[a], wgt)
+                }
+            }
+        }
+        for si in 0..xw {
+            let cv = cov[si]
+            if cv >= 1.0 && solid_fast {
+                let px = xs + si.to_i64()
+                let o = (j.to_u64() * c.w + px.to_u64()) * 3
+                let dr = c.px.byte(o).to_f64()
+                let dg = c.px.byte(o + 1).to_f64()
+                let db = c.px.byte(o + 2).to_f64()
+                c.px.set(o, to_byte(dr * fom + fcr))
+                c.px.set(o + 1, to_byte(dg * fom + fcg))
+                c.px.set(o + 2, to_byte(db * fom + fcb))
+            } else if cv > 0.0 {
+                let px = xs + si.to_i64()
+                apply_cov(mut c, px, j, s, cv, cb, clipped)
+            }
+        }
+    }
+}
+
+// --- stroke (union of capsules) ----------------------------------------------
+
+// Horizontal cross-section of the capsule around segment AB at ordinate y
+// (radius r): returns (minx, maxx, found).
+priv fn capsule_span(ax: f64, ay: f64, bx: f64, by: f64, r: f64, y: f64) -> (f64, f64, bool) {
+    let mn = 1000000000000.0
+    let mx = -1000000000000.0
+    let found = false
+    // endpoint disks
+    let da = y - ay
+    let ra = r * r - da * da
+    if ra >= 0.0 {
+        let s = std.f64.sqrt(ra)
+        let lo = ax - s
+        let hi = ax + s
+        if lo < mn { mn = lo }
+        if hi > mx { mx = hi }
+        found = true
+    }
+    let db = y - by
+    let rb = r * r - db * db
+    if rb >= 0.0 {
+        let s = std.f64.sqrt(rb)
+        let lo = bx - s
+        let hi = bx + s
+        if lo < mn { mn = lo }
+        if hi > mx { mx = hi }
+        found = true
+    }
+    // offset band lines
+    let dx = bx - ax
+    let dy = by - ay
+    let len = std.f64.sqrt(dx * dx + dy * dy)
+    if len > 1.0e-12 {
+        let nx = (0.0 - dy) / len
+        let ny = dx / len
+        if dy > 1.0e-12 || dy < -1.0e-12 {
+            let t1 = (y - ay - r * ny) / dy
+            if t1 >= 0.0 && t1 <= 1.0 {
+                let xx = ax + t1 * dx + r * nx
+                if xx < mn { mn = xx }
+                if xx > mx { mx = xx }
+                found = true
+            }
+            let t2 = (y - ay + r * ny) / dy
+            if t2 >= 0.0 && t2 <= 1.0 {
+                let xx = ax + t2 * dx - r * nx
+                if xx < mn { mn = xx }
+                if xx > mx { mx = xx }
+                found = true
+            }
+        } else {
+            // horizontal segment: band is a horizontal strip
+            if y >= ay - r && y <= ay + r {
+                let lo = fmin(ax, bx)
+                let hi = fmax(ax, bx)
+                if lo < mn { mn = lo }
+                if hi > mx { mx = hi }
+                found = true
+            }
+        }
+    }
+    (mn, mx, found)
+}
+
+@inline
+priv fn dist_point_seg(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let vx = bx - ax
+    let vy = by - ay
+    let l2 = vx * vx + vy * vy
+    if l2 <= 0.0 {
+        let dx = px - ax
+        let dy = py - ay
+        std.f64.sqrt(dx * dx + dy * dy)
+    } else {
+        let t = ((px - ax) * vx + (py - ay) * vy) / l2
+        let tc = c01(t)
+        let qx = px - (ax + tc * vx)
+        let qy = py - (ay + tc * vy)
+        std.f64.sqrt(qx * qx + qy * qy)
+    }
+}
+
+pub fn stroke_polyline(mut c: Canvas, pts: [f64], width: f64, col: bframes.color.Color, closed: bool) {
+    if !pad_finite(c) { return }
+    if !finite_coord(width) || !(width > 0.0) { return }
+    let n = pts.len() / 2
+    if n == 0 { return }
+    for k in 0..(n * 2) {
+        if !finite_coord(pts[k]) { return }
+    }
+    let rad = width * 0.5
+    let s = solid_shader(col.r, col.g, col.b, col.a)
+    if !(s.a0 > 0.0) { return }
+    // overall bbox
+    let bxmin = pts[0]
+    let bxmax = pts[0]
+    let bymin = pts[1]
+    let bymax = pts[1]
+    for k in 1..n {
+        let vx = pts[k * 2]
+        let vy = pts[k * 2 + 1]
+        if vx < bxmin { bxmin = vx }
+        if vx > bxmax { bxmax = vx }
+        if vy < bymin { bymin = vy }
+        if vy > bymax { bymax = vy }
+    }
+    let pad = rad + 0.8
+    let cb = current_clip(c)
+    let clipped = is_clipped(c, cb)
+    let solid_fast2 = s.kind == 0 && !clipped
+    let fa = s.a0
+    let fom = 1.0 - fa
+    let fcr = s.r0 * fa
+    let fcg = s.g0 * fa
+    let fcb = s.b0 * fa
+    let xs = imax(clip_ix0(c, cb), ffloor_i(bxmin - pad))
+    let xe = imin(clip_ix1(c, cb), fceil_i(bxmax + pad))
+    let ys = imax(clip_iy0(c, cb), ffloor_i(bymin - pad))
+    let ye = imin(clip_iy1(c, cb), fceil_i(bymax + pad))
+    if xs >= xe || ys >= ye { return }
+    let xw = (xe - xs).to_u64()
+    let row: buf<f64> = std.buf.filled<f64>(xw, 0.0)
+    let soft = width < 1.5
+    let nseg = if n == 1 { 1u64 } else if closed { n } else { n - 1 }
+    for j in ys..ye {
+        for si in 0..xw {
+            row[si] = 0.0
+        }
+        let yc = j.to_f64() + 0.5
+        for seg in 0..nseg {
+            let ax = pts[seg * 2]
+            let ay = pts[seg * 2 + 1]
+            let bxi = 0.0
+            let byi = 0.0
+            if n == 1 {
+                bxi = ax
+                byi = ay
+            } else {
+                let nxt = if seg + 1 < n { seg + 1 } else { 0 }
+                bxi = pts[nxt * 2]
+                byi = pts[nxt * 2 + 1]
+            }
+            let ylo = fmin(ay, byi) - pad
+            let yhi = fmax(ay, byi) + pad
+            if yc < ylo || yc > yhi { continue }
+            let sp = capsule_span(ax, ay, bxi, byi, pad, yc)
+            if !sp.2 { continue }
+            let ix0 = imax(xs, ffloor_i(sp.0) - 1)
+            let ix1 = imin(xe - 1, fceil_i(sp.1) + 1)
+            if ix0 > ix1 { continue }
+            for i in ix0..(ix1 + 1) {
+                let xc = i.to_f64() + 0.5
+                let cv = 0.0
+                if soft {
+                    let cnt = 0i64
+                    let px0 = i.to_f64()
+                    let py0 = j.to_f64()
+                    for sy in 0..4u64 {
+                        let py = py0 + (sy.to_f64() + 0.5) * 0.25
+                        for sx in 0..4u64 {
+                            let px = px0 + (sx.to_f64() + 0.5) * 0.25
+                            let d = dist_point_seg(px, py, ax, ay, bxi, byi)
+                            if d <= rad {
+                                cnt += 1
+                            }
+                        }
+                    }
+                    cv = cnt.to_f64() / 16.0
+                } else {
+                    let d = dist_point_seg(xc, yc, ax, ay, bxi, byi)
+                    cv = c01(rad + 0.5 - d)
+                }
+                if cv > 0.0 {
+                    let idx = (i - xs).to_u64()
+                    if cv > row[idx] {
+                        row[idx] = cv
+                    }
+                }
+            }
+        }
+        for si in 0..xw {
+            let cv = row[si]
+            if cv >= 1.0 && solid_fast2 {
+                let px = xs + si.to_i64()
+                let o = (j.to_u64() * c.w + px.to_u64()) * 3
+                let dr = c.px.byte(o).to_f64()
+                let dg = c.px.byte(o + 1).to_f64()
+                let db = c.px.byte(o + 2).to_f64()
+                c.px.set(o, to_byte(dr * fom + fcr))
+                c.px.set(o + 1, to_byte(dg * fom + fcg))
+                c.px.set(o + 2, to_byte(db * fom + fcb))
+            } else if cv > 0.0 {
+                let px = xs + si.to_i64()
+                apply_cov(mut c, px, j, s, cv, cb, clipped)
+            }
+        }
+    }
+}
+
+// --- clip stack --------------------------------------------------------------
+
+@inline
+priv fn clamp_canvas(x: f64, lo: f64, hi: f64) -> f64 {
+    if !(x == x) { lo } else if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn push_clip(mut c: Canvas, x: f64, y: f64, w: f64, h: f64) {
+    let cur = current_clip(c)
+    let wi = c.w.to_f64()
+    let hi_f = c.h.to_f64()
+    let bad = !finite_coord(x) || !finite_coord(y) || !finite_coord(w) || !finite_coord(h) || !(w > 0.0) || !(h > 0.0)
+    if bad {
+        c.clips.push(ClipBox { x0: cur.x0, y0: cur.y0, x1: cur.x0, y1: cur.y0 })
+        return
+    }
+    let x1 = x + w
+    let y1 = y + h
+    if !finite_coord(x1) || !finite_coord(y1) {
+        c.clips.push(ClipBox { x0: cur.x0, y0: cur.y0, x1: cur.x0, y1: cur.y0 })
+        return
+    }
+    let nx0 = fmax(fmax(x, cur.x0), 0.0)
+    let ny0 = fmax(fmax(y, cur.y0), 0.0)
+    let nx1 = fmin(fmin(x1, cur.x1), wi)
+    let ny1 = fmin(fmin(y1, cur.y1), hi_f)
+    c.clips.push(ClipBox { x0: nx0, y0: ny0, x1: nx1, y1: ny1 })
+}
+
+pub fn pop_clip(mut c: Canvas) {
+    let n = c.clips.len()
+    if n > 0 {
+        c.clips.truncate(n - 1)
+    }
+}
+
+// --- PPM writer --------------------------------------------------------------
+
+pub fn write_ppm(c: Canvas, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if c.w > MAX_DIM || c.h > MAX_DIM {
+        fail std.sys.io(std.sys.IoKind.Invalid, path.clone())
+    }
+    if c.w > 0 && c.h > 0 && c.w > MAX_PIXELS / c.h {
+        fail std.sys.io(std.sys.IoKind.Invalid, path.clone())
+    }
+    let total = if c.w == 0 || c.h == 0 { 0 } else { c.w * c.h * 3 }
+    if c.px.len() < total {
+        fail std.sys.io(std.sys.IoKind.Invalid, path.clone())
+    }
+    let out = std.bytes.Bytes.with_capacity(32 + total)
+    out.push_str("P6\n")
+    out.push_u64(c.w)
+    out.push_byte(' ')
+    out.push_u64(c.h)
+    out.push_str("\n255\n")
+    if total > 0 {
+        out.push_bytes(c.px.view_range(0, total))
+    }
+    let vout: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    std.sys.Fs.write(path, vout)?
+}

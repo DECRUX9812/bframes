@@ -1,0 +1,538 @@
+namespace bframes.render_tests
+
+// Tests for bframes.scene builders/modifiers and bframes.render walking the tree.
+
+priv fn col_eq(a: bframes.color.Color, b: bframes.color.Color) -> bool {
+    let dr = a.r - b.r
+    let dg = a.g - b.g
+    let db = a.b - b.b
+    let da = a.a - b.a
+    let adr = if dr < 0.0 { 0.0 - dr } else { dr }
+    let adg = if dg < 0.0 { 0.0 - dg } else { dg }
+    let adb = if db < 0.0 { 0.0 - db } else { db }
+    let ada = if da < 0.0 { 0.0 - da } else { da }
+    adr < 0.0001 && adg < 0.0001 && adb < 0.0001 && ada < 0.0001
+}
+
+priv fn new_cv() -> bframes.canvas.Canvas {
+    let c = bframes.canvas.new(64, 64)
+    bframes.canvas.fill(mut c, bframes.color.black())
+    c
+}
+
+priv fn px(c: bframes.canvas.Canvas, x: u64, y: u64) -> (i64, i64, i64) {
+    let o = (y * c.w + x) * 3
+    (c.px.byte(o).to_i64(), c.px.byte(o + 1).to_i64(), c.px.byte(o + 2).to_i64())
+}
+
+priv fn near(actual: i64, want: i64, tol: i64) -> bool {
+    let d = actual - want
+    let ad = if d < 0 { 0 - d } else { d }
+    ad <= tol
+}
+
+priv fn is_black(c: bframes.canvas.Canvas, x: u64, y: u64) -> bool {
+    let v = px(c, x, y)
+    v.0 <= 2 && v.1 <= 2 && v.2 <= 2
+}
+
+priv fn is_rgb(c: bframes.canvas.Canvas, x: u64, y: u64, r: i64, g: i64, b: i64, tol: i64) -> bool {
+    let v = px(c, x, y)
+    near(v.0, r, tol) && near(v.1, g, tol) && near(v.2, b, tol)
+}
+
+fn render_into(mut c: bframes.canvas.Canvas, n: bframes.scene.Node) {
+    let fonts: [bframes.text.Font] = []
+    bframes.render.draw(mut c, n, fonts)
+}
+
+// ---------------- scene builders ----------------
+
+test "scene rect ctor fields" {
+    let c = bframes.color.rgb(255, 0, 0)
+    let n = bframes.scene.rect(10.0, 20.0, 30.0, 40.0, c)
+    assert n.transform.e == 10.0 && n.transform.f == 20.0
+    assert n.transform.a == 1.0 && n.transform.d == 1.0
+    assert n.transform.b == 0.0 && n.transform.c == 0.0
+    assert n.alpha == 1.0
+    assert n.stroke_width == 0.0
+    assert n.children.len() == 0
+    assert n.stroke is .None
+    assert n.clip is .None
+    match n.paint {
+        .Some(p) => {
+            match p {
+                .Solid(k) => assert col_eq(k, c)
+                _ => assert false
+            }
+        }
+        .None => assert false
+    }
+    match n.kind {
+        .Rect { w, h, rx } => {
+            assert w == 30.0 && h == 40.0 && rx == 0.0
+        }
+        _ => assert false
+    }
+}
+
+test "scene round rect ctor fields" {
+    let c = bframes.color.rgb(1, 2, 3)
+    let n = bframes.scene.round_rect(1.0, 2.0, 3.0, 4.0, 5.0, c)
+    match n.kind {
+        .Rect { w, h, rx } => {
+            assert w == 3.0 && h == 4.0 && rx == 5.0
+        }
+        _ => assert false
+    }
+}
+
+test "scene circle ellipse ctor fields" {
+    let c = bframes.color.rgb(9, 9, 9)
+    let a = bframes.scene.circle(11.0, 12.0, 13.0, c)
+    assert a.transform.e == 11.0 && a.transform.f == 12.0
+    match a.kind {
+        .Circle { r } => assert r == 13.0
+        _ => assert false
+    }
+    let b = bframes.scene.ellipse(1.0, 2.0, 7.0, 8.0, c)
+    match b.kind {
+        .Ellipse { rx, ry } => {
+            assert rx == 7.0 && ry == 8.0
+        }
+        _ => assert false
+    }
+}
+
+test "scene line ctor stroke only" {
+    let c = bframes.color.rgb(250, 250, 250)
+    let n = bframes.scene.line(10.0, 20.0, 40.0, 60.0, 3.0, c)
+    assert n.transform.e == 10.0 && n.transform.f == 20.0
+    assert n.paint is .None
+    assert n.stroke_width == 3.0
+    match n.stroke {
+        .Some(k) => assert col_eq(k, c)
+        .None => assert false
+    }
+    match n.kind {
+        .Line { x2, y2 } => {
+            assert x2 == 30.0 && y2 == 40.0
+        }
+        _ => assert false
+    }
+}
+
+test "scene poly path ctor identity" {
+    let c = bframes.color.rgb(3, 4, 5)
+    let pts: Vec<f64> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let p = bframes.scene.poly(pts, c)
+    assert p.transform.a == 1.0 && p.transform.e == 0.0 && p.transform.f == 0.0
+    match p.kind {
+        .Poly { pts: q } => assert q.len() == 6 && q[0] == 1.0 && q[5] == 6.0
+        _ => assert false
+    }
+    let cmds: Vec<bframes.scene.Cmd> = [
+        bframes.scene.move_to(1.0, 1.0),
+        bframes.scene.line_to(9.0, 1.0),
+        bframes.scene.quad_to(5.0, 2.0, 9.0, 9.0),
+        bframes.scene.cubic_to(1.0, 2.0, 3.0, 4.0, 5.0, 6.0),
+        bframes.scene.close_path()
+    ]
+    let pth = bframes.scene.path(cmds, c)
+    assert pth.transform.a == 1.0 && pth.transform.e == 0.0
+    match pth.kind {
+        .Path { cmds: got } => {
+            assert got.len() == 5
+            match got[2] {
+                .Quad { cx, cy, x, y } => {
+                    assert cx == 5.0 && cy == 2.0 && x == 9.0 && y == 9.0
+                }
+                _ => assert false
+            }
+            match got[3] {
+                .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                    assert c1x == 1.0 && c1y == 2.0 && c2x == 3.0 && c2y == 4.0 && x == 5.0 && y == 6.0
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "scene text group ctors" {
+    let c = bframes.color.rgb(200, 201, 202)
+    let t = bframes.scene.text(30.0, 40.0, "abc", 24.0, c)
+    assert t.transform.e == 30.0 && t.transform.f == 40.0
+    match t.kind {
+        .Text { s, font, size, align, tracking } => {
+            assert s == "abc" && font == 0 && size == 24.0 && tracking == 0.0
+            assert align is .Left
+        }
+        _ => assert false
+    }
+    let g = bframes.scene.group([t])
+    assert g.children.len() == 0
+    match g.kind {
+        .Group(kids) => assert kids.len() == 1
+        _ => assert false
+    }
+}
+
+test "scene modifiers fields" {
+    let c = bframes.color.rgb(10, 20, 30)
+    let d = bframes.color.rgb(40, 50, 60)
+    let g = bframes.canvas.Paint.Linear(bframes.canvas.LinearGrad { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0, from: c, to: d })
+    let n = bframes.scene.rect(10.0, 0.0, 20.0, 10.0, c).fill(g).stroke(2.5, d).moved(5.0, 5.0).opacity(0.3)
+    assert n.transform.e == 15.0 && n.transform.f == 5.0
+    assert n.stroke_width == 2.5
+    assert n.alpha == 0.3
+    match n.paint {
+        .Some(.Linear(lg)) => assert lg.x2 == 1.0 && col_eq(lg.to, d)
+        _ => assert false
+    }
+    match n.stroke {
+        .Some(k) => assert col_eq(k, d)
+        .None => assert false
+    }
+    let h = bframes.scene.rect(0.0, 0.0, 10.0, 10.0, c).opacity(2.0)
+    assert h.alpha == 1.0
+    let l = bframes.scene.rect(0.0, 0.0, 10.0, 10.0, c).opacity(0.0 - 3.0)
+    assert l.alpha == 0.0
+    let nan = bframes.scene.rect(0.0, 0.0, 10.0, 10.0, c).opacity(std.f64.NAN)
+    assert nan.alpha == 0.0
+}
+
+test "scene transform modifiers" {
+    let c = bframes.color.white()
+    let r = bframes.scene.rect(0.0, 0.0, 10.0, 10.0, c).rotated(90.0).scaled(2.0, 3.0)
+    // then(rotate 90, scale 2,3) = scale * rotate
+    let p = bframes.geom.apply(r.transform, 1.0, 0.0)
+    // rotate 90: (0,1) -> scale: (0,3)
+    assert p.0 > -0.001 && p.0 < 0.001
+    assert p.1 > 2.999 && p.1 < 3.001
+    let a = bframes.scene.rect(1.0, 1.0, 2.0, 2.0, c).at(bframes.geom.translate(7.0, 8.0))
+    assert a.transform.e == 7.0 && a.transform.f == 8.0 && a.transform.a == 1.0
+}
+
+test "scene text modifiers and rounded" {
+    let c = bframes.color.white()
+    let t = bframes.scene.text(0.0, 0.0, "hi", 12.0, c).with_font(3).aligned(bframes.geom.Align.Center).tracked(1.5)
+    match t.kind {
+        .Text { s, font, size, align, tracking } => {
+            assert s == "hi" && font == 3 && size == 12.0 && tracking == 1.5
+            assert align is .Center
+        }
+        _ => assert false
+    }
+    let t2 = t.clone().aligned(bframes.geom.Align.Right).tracked(0.0 - 2.0).with_font(1)
+    match t2.kind {
+        .Text { font, align, tracking, .. } => {
+            assert font == 1 && tracking == 0.0 - 2.0
+            assert align is .Right
+        }
+        _ => assert false
+    }
+    let rr = bframes.scene.rect(0.0, 0.0, 20.0, 20.0, c).rounded(4.0)
+    match rr.kind {
+        .Rect { w, h, rx } => {
+            assert w == 20.0 && h == 20.0 && rx == 4.0
+        }
+        _ => assert false
+    }
+    let rn = bframes.scene.rect(0.0, 0.0, 20.0, 20.0, c).rounded(0.0 - 5.0)
+    match rn.kind {
+        .Rect { rx, .. } => assert rx == 0.0
+        _ => assert false
+    }
+    let ci = bframes.scene.circle(0.0, 0.0, 5.0, c).rounded(3.0).with_font(2).aligned(bframes.geom.Align.Left).tracked(1.0)
+    match ci.kind {
+        .Circle { r } => assert r == 5.0
+        _ => assert false
+    }
+    let cl = bframes.scene.group([t.clone()]).clipped(1.0, 2.0, 3.0, 4.0)
+    match cl.clip {
+        .Some(k) => assert k.x == 1.0 && k.y == 2.0 && k.w == 3.0 && k.h == 4.0
+        .None => assert false
+    }
+}
+
+// ---------------- renderer ----------------
+
+test "render solid rect and outside" {
+    let cv = new_cv()
+    let damage = bframes.scene.rect(10.0, 10.0, 20.0, 20.0, bframes.color.rgb(255, 0, 0))
+    render_into(mut cv, damage)
+    assert is_rgb(cv, 20, 20, 255, 0, 0, 1)
+    assert is_rgb(cv, 10, 10, 255, 0, 0, 1)
+    assert is_black(cv, 5, 5)
+    assert is_black(cv, 35, 35)
+}
+
+test "render opacity blend and skip" {
+    let cv = new_cv()
+    let a = bframes.scene.rect(0.0, 0.0, 32.0, 32.0, bframes.color.rgb(255, 0, 0)).opacity(0.5)
+    let b = bframes.scene.rect(32.0, 32.0, 32.0, 32.0, bframes.color.rgb(0, 255, 0)).opacity(0.0001)
+    let g = bframes.scene.group([a, b])
+    render_into(mut cv, g)
+    assert is_rgb(cv, 10, 10, 128, 0, 0, 3)
+    assert is_black(cv, 40, 40)
+}
+
+test "render alpha nan skipped" {
+    let cv = new_cv()
+    let bad = bframes.scene.rect(0.0, 0.0, 64.0, 64.0, bframes.color.white())
+    bad.alpha = std.f64.NAN
+    render_into(mut cv, bad)
+    assert is_black(cv, 32, 32)
+}
+
+test "render nested group translate scale rotate" {
+    let cv = new_cv()
+    let child = bframes.scene.rect(5.0, 0.0, 5.0, 5.0, bframes.color.rgb(255, 0, 0))
+    let g = bframes.scene.group([child]).scaled(2.0, 2.0)
+    render_into(mut cv, g)
+    // parent scale applies to child's local translate: 5..10 -> 10..20
+    assert is_rgb(cv, 17, 2, 255, 0, 0, 1)
+    assert is_black(cv, 7, 2)
+    let cv2 = new_cv()
+    let r = bframes.scene.rect(0.0, 0.0, 10.0, 4.0, bframes.color.rgb(0, 255, 0))
+    let gr = bframes.scene.group([r]).rotated(90.0).moved(40.0, 20.0)
+    render_into(mut cv2, gr)
+    // local x 0..10 y 0..4 -> rotate 90 -> x -4..0, y 0..10 -> + (40,20)
+    assert is_rgb(cv2, 38, 25, 0, 255, 0, 1)
+    assert is_black(cv2, 42, 25)
+}
+
+test "render clip rect limits children" {
+    let cv = new_cv()
+    let big = bframes.scene.rect(0.0, 0.0, 50.0, 50.0, bframes.color.rgb(255, 0, 0))
+    let g = bframes.scene.group([big.clone()]).moved(10.0, 10.0).clipped(0.0, 0.0, 12.0, 12.0)
+    render_into(mut cv, g)
+    assert is_rgb(cv, 15, 15, 255, 0, 0, 1)
+    assert is_black(cv, 30, 30)
+    assert is_black(cv, 5, 5)
+    let cv2 = new_cv()
+    let z = bframes.scene.group([big]).clipped(0.0, 0.0, 0.0 - 4.0, 10.0)
+    render_into(mut cv2, z)
+    assert is_black(cv2, 5, 5)
+}
+
+test "render circle ellipse and strokes" {
+    let cv = new_cv()
+    let ci = bframes.scene.circle(20.0, 20.0, 10.0, bframes.color.rgb(0, 255, 0))
+    let el = bframes.scene.ellipse(46.0, 20.0, 12.0, 5.0, bframes.color.rgb(0, 0, 255))
+    let g = bframes.scene.group([ci, el])
+    render_into(mut cv, g)
+    assert is_rgb(cv, 20, 20, 0, 255, 0, 1)
+    assert is_black(cv, 31, 20)
+    assert is_rgb(cv, 46, 20, 0, 0, 255, 1)
+    assert is_rgb(cv, 52, 20, 0, 0, 255, 1)
+    assert is_black(cv, 46, 30)
+}
+
+test "render line stroke round caps" {
+    let cv = new_cv()
+    let ln = bframes.scene.line(5.0, 32.0, 59.0, 32.0, 4.0, bframes.color.rgb(255, 255, 255))
+    render_into(mut cv, ln)
+    assert is_rgb(cv, 32, 32, 255, 255, 255, 2)
+    assert is_rgb(cv, 5, 32, 255, 255, 255, 2)
+    let cv2 = new_cv()
+    let ln0 = bframes.scene.line(5.0, 32.0, 59.0, 32.0, 0.0, bframes.color.rgb(255, 255, 255))
+    render_into(mut cv2, ln0)
+    assert is_black(cv2, 32, 32)
+}
+
+test "render poly fill and odd pts" {
+    let cv = new_cv()
+    let pts: Vec<f64> = [10.0, 10.0, 50.0, 10.0, 30.0, 50.0, 999.0]
+    let tri = bframes.scene.poly(pts, bframes.color.rgb(255, 0, 0))
+    render_into(mut cv, tri)
+    assert is_rgb(cv, 30, 20, 255, 0, 0, 1)
+    assert is_black(cv, 10, 45)
+    assert is_black(cv, 55, 20)
+}
+
+test "render path fill stroke curves" {
+    let cv = new_cv()
+    let cmds: Vec<bframes.scene.Cmd> = [
+        bframes.scene.move_to(10.0, 10.0),
+        bframes.scene.line_to(50.0, 10.0),
+        bframes.scene.line_to(50.0, 50.0),
+        bframes.scene.close_path()
+    ]
+    let tri = bframes.scene.path(cmds, bframes.color.rgb(255, 0, 0))
+    render_into(mut cv, tri)
+    assert is_rgb(cv, 45, 15, 255, 0, 0, 1)
+    assert is_black(cv, 15, 45)
+
+    let cv2 = new_cv()
+    let open_cmds: Vec<bframes.scene.Cmd> = [
+        bframes.scene.move_to(10.0, 32.0),
+        bframes.scene.line_to(54.0, 32.0)
+    ]
+    let ln = bframes.scene.path(open_cmds, bframes.color.white())
+    ln.paint = Option.None
+    ln.stroke = Option.Some(bframes.color.rgb(255, 255, 255))
+    ln.stroke_width = 4.0
+    render_into(mut cv2, ln)
+    assert is_rgb(cv2, 32, 32, 255, 255, 255, 2)
+    assert is_black(cv2, 32, 45)
+
+    let cv3 = new_cv()
+    let q_cmds: Vec<bframes.scene.Cmd> = [
+        bframes.scene.move_to(10.0, 50.0),
+        bframes.scene.quad_to(30.0, 10.0, 50.0, 50.0),
+        bframes.scene.close_path()
+    ]
+    let q = bframes.scene.path(q_cmds, bframes.color.rgb(0, 255, 0))
+    render_into(mut cv3, q)
+    assert is_rgb(cv3, 30, 42, 0, 255, 0, 1)
+    assert is_black(cv3, 30, 12)
+}
+
+test "render gradients linear radial" {
+    let cv = new_cv()
+    let p = bframes.canvas.Paint.Linear(bframes.canvas.LinearGrad { x1: 0.0, y1: 0.0, x2: 64.0, y2: 0.0, from: bframes.color.rgb(255, 0, 0), to: bframes.color.rgb(0, 0, 255) })
+    let r = bframes.scene.rect(0.0, 0.0, 64.0, 64.0, bframes.color.white()).fill(p)
+    render_into(mut cv, r)
+    assert is_rgb(cv, 1, 32, 251, 0, 4, 8)
+    assert is_rgb(cv, 32, 32, 127, 0, 128, 8)
+    assert is_rgb(cv, 62, 32, 8, 0, 247, 8)
+    let cv2 = new_cv()
+    let rp = bframes.canvas.Paint.Radial(bframes.canvas.RadialGrad { cx: 0.0, cy: 0.0, r: 30.0, from: bframes.color.rgb(255, 255, 255), to: bframes.color.rgb(0, 0, 0) })
+    let ci = bframes.scene.circle(32.0, 32.0, 30.0, bframes.color.white()).fill(rp)
+    render_into(mut cv2, ci)
+    let mid = px(cv2, 32, 32)
+    assert mid.0 > 230 && mid.1 > 230 && mid.2 > 230
+    let edge = px(cv2, 60, 32)
+    assert edge.0 < 40 && edge.1 < 40 && edge.2 < 40
+}
+
+test "render stroke scales with transform" {
+    let cv = bframes.canvas.new(128, 64)
+    bframes.canvas.fill(mut cv, bframes.color.black())
+    let ln = bframes.scene.line(10.0, 10.0, 50.0, 10.0, 2.0, bframes.color.white()).scaled(2.0, 2.0)
+    render_into(mut cv, ln)
+    // endpoints (20,20)-(100,20), width 4 -> covers y 18..22
+    assert is_rgb(cv, 60, 19, 255, 255, 255, 30)
+    assert is_rgb(cv, 60, 21, 255, 255, 255, 30)
+    assert is_black(cv, 60, 26)
+}
+
+test "render degenerate inputs draw nothing" {
+    let cv = new_cv()
+    let c = bframes.color.rgb(255, 0, 255)
+    let a = bframes.scene.rect(0.0, 0.0, 0.0, 20.0, c)
+    let b = bframes.scene.rect(0.0, 0.0, 20.0, 0.0 - 5.0, c)
+    let d = bframes.scene.circle(32.0, 32.0, 0.0 - 2.0, c)
+    let e = bframes.scene.ellipse(32.0, 32.0, 0.0, 10.0, c)
+    let empty_pts: Vec<f64> = []
+    let f = bframes.scene.poly(empty_pts, c)
+    let one_pt: Vec<f64> = [32.0, 32.0, 40.0]
+    let g = bframes.scene.poly(one_pt, c)
+    let empty_cmds: Vec<bframes.scene.Cmd> = []
+    let h = bframes.scene.path(empty_cmds, c)
+    let i = bframes.scene.line(0.0, 0.0, 64.0, 64.0, 0.0 - 1.0, c)
+    let j = bframes.scene.circle(32.0, 32.0, 30.0, c).stroke(0.0 - 2.0, c)
+    j.paint = Option.None
+    let k = bframes.scene.rect(0.0, 0.0, 64.0, 64.0, c).at(bframes.geom.translate(std.f64.NAN, 0.0))
+    let l = bframes.scene.rect(0.0, 0.0, 64.0, 64.0, c).at(bframes.geom.scale(std.f64.INFINITY, 1.0))
+    let m = bframes.scene.line(0.0, 0.0, 64.0, 64.0, 2.0, c)
+    m.stroke_width = std.f64.NAN
+    let n = bframes.scene.rect(0.0, 0.0, 64.0, 64.0, c).at(bframes.geom.scale(0.0, 0.0))
+    let o = bframes.scene.text(0.0, 20.0, "", 12.0, c)
+    let p = bframes.scene.text(0.0, 20.0, "x", 0.0 - 12.0, c)
+    let q = bframes.scene.text(0.0, 20.0, "x", 12.0, c).with_font(99)
+    let all: Vec<bframes.scene.Node> = [a, b, d, e, f, g, h, i, j, k, l, m, n, o, p, q]
+    let grp = bframes.scene.group(all)
+    render_into(mut cv, grp)
+    assert is_black(cv, 32, 32)
+    assert is_black(cv, 1, 1)
+}
+
+test "render group children order and node children" {
+    let cv = new_cv()
+    let under = bframes.scene.rect(0.0, 0.0, 40.0, 40.0, bframes.color.rgb(255, 0, 0))
+    let over = bframes.scene.rect(10.0, 10.0, 20.0, 20.0, bframes.color.rgb(0, 0, 255))
+    let g = bframes.scene.group([under, over])
+    render_into(mut cv, g)
+    assert is_rgb(cv, 20, 20, 0, 0, 255, 1)
+    assert is_rgb(cv, 5, 5, 255, 0, 0, 1)
+    // Own shape first, then Node.children
+    let cv2 = new_cv()
+    let base = bframes.scene.rect(0.0, 0.0, 40.0, 40.0, bframes.color.rgb(255, 0, 0))
+    let kid = bframes.scene.rect(10.0, 10.0, 20.0, 20.0, bframes.color.rgb(0, 255, 0))
+    base.children.push(kid)
+    render_into(mut cv2, base)
+    assert is_rgb(cv2, 20, 20, 0, 255, 0, 1)
+    assert is_rgb(cv2, 5, 5, 255, 0, 0, 1)
+}
+
+test "render alpha multiplies down tree" {
+    let cv = new_cv()
+    let child = bframes.scene.rect(0.0, 0.0, 64.0, 64.0, bframes.color.rgb(255, 255, 255))
+    let g = bframes.scene.group([child]).opacity(0.5)
+    render_into(mut cv, g)
+    assert is_rgb(cv, 32, 32, 128, 128, 128, 3)
+    let cv2 = new_cv()
+    let child2 = bframes.scene.rect(0.0, 0.0, 64.0, 64.0, bframes.color.rgb(255, 255, 255)).opacity(0.5)
+    let g2 = bframes.scene.group([child2]).opacity(0.5)
+    render_into(mut cv2, g2)
+    assert is_rgb(cv2, 32, 32, 64, 64, 64, 3)
+}
+
+test "render text skipped without fonts" {
+    let cv = new_cv()
+    let t = bframes.scene.text(10.0, 32.0, "hello", 20.0, bframes.color.white())
+    render_into(mut cv, t)
+    assert is_black(cv, 20, 30)
+    let t2 = bframes.scene.text(10.0, 32.0, "hello", 20.0, bframes.color.white()).with_font(3)
+    render_into(mut cv, t2)
+    assert is_black(cv, 20, 30)
+}
+
+test "render rounded rect rotated stroke" {
+    let cv = bframes.canvas.new(128, 128)
+    bframes.canvas.fill(mut cv, bframes.color.black())
+    let r = bframes.scene.round_rect(0.0 - 30.0, 0.0 - 20.0, 60.0, 40.0, 10.0, bframes.color.rgb(255, 0, 0)).rotated(30.0).moved(64.0, 64.0)
+    let g = bframes.scene.group([r])
+    render_into(mut cv, g)
+    assert is_rgb(cv, 64, 64, 255, 0, 0, 1)
+    let cv2 = bframes.canvas.new(128, 128)
+    bframes.canvas.fill(mut cv2, bframes.color.black())
+    let r2 = bframes.scene.round_rect(20.0, 20.0, 60.0, 40.0, 10.0, bframes.color.rgb(255, 0, 0)).stroke(4.0, bframes.color.rgb(0, 255, 0))
+    render_into(mut cv2, r2)
+    // interior filled red, near edge stroke green
+    assert is_rgb(cv2, 50, 40, 255, 0, 0, 1)
+    assert px(cv2, 50, 21).1 > 150
+}
+
+test "render deep nesting no trap and depth guard" {
+    // 150 levels: leaf still visible
+    let cv = new_cv()
+    let leaf = bframes.scene.rect(10.0, 10.0, 8.0, 8.0, bframes.color.rgb(255, 0, 0))
+    let n = leaf
+    let d: u64 = 0
+    while d < 150 {
+        let kids: Vec<bframes.scene.Node> = []
+        kids.push(n)
+        n = bframes.scene.Node { kind: bframes.scene.Kind.Group(kids), transform: bframes.geom.identity(), paint: Option.None, stroke: Option.None, stroke_width: 0.0, alpha: 1.0, clip: Option.None, children: [] }
+        d += 1
+    }
+    render_into(mut cv, n)
+    assert is_rgb(cv, 14, 14, 255, 0, 0, 1)
+    // 4500 levels: exceeds MAX_DEPTH, skipped safely
+    let cv2 = new_cv()
+    let leaf2 = bframes.scene.rect(10.0, 10.0, 8.0, 8.0, bframes.color.rgb(255, 0, 0))
+    let deep = leaf2
+    let k: u64 = 0
+    while k < 4500 {
+        let kids2: Vec<bframes.scene.Node> = []
+        kids2.push(deep)
+        deep = bframes.scene.Node { kind: bframes.scene.Kind.Group(kids2), transform: bframes.geom.identity(), paint: Option.None, stroke: Option.None, stroke_width: 0.0, alpha: 1.0, clip: Option.None, children: [] }
+        k += 1
+    }
+    render_into(mut cv2, deep)
+    assert is_black(cv2, 14, 14)
+}

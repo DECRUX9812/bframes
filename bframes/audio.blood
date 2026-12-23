@@ -1,0 +1,1172 @@
+namespace bframes.audio
+
+// ============================================================================
+// PUBLIC API — bframes.audio, a small from-scratch synthesizer (16-bit stereo WAV)
+// ============================================================================
+//
+// Types (contract, frozen):
+//   enum Wave { Sine, Square, Saw, Triangle, Noise }            @derive(Copy, Eq)
+//   struct Mix { rate: u64, len: u64, l: Vec<f64>, r: Vec<f64> }
+//
+//   mix(seconds: f64, rate: u64) -> Mix
+//       Allocates len = round(seconds * rate) zeroed stereo frames.
+//   add_tone(mut m, start, dur, freq, amp, wave, attack, release)
+//   add_tone_pan(mut m, start, dur, freq, amp, wave, attack, release, pan)   pan -1..1
+//   add_sweep(mut m, start, dur, f0, f1, amp, wave, attack, release)         exponential glide
+//   add_noise(mut m, start, dur, amp, attack, release)                       deterministic
+//   add_kick(mut m, start, amp)          sine thump ~120 Hz -> ~45 Hz, exp decay
+//   set_gain(mut m, gain)                 multiply every sample
+//   peak(m) -> f64                        max |sample| across both channels
+//   write_wav(m, path) needs { std.sys.Fs } fails { std.sys.IoError }
+//       RIFF/WAVE PCM16 stereo. Scales down to 0.98 peak when peak > 0.98.
+//
+// All add_* CLIP to the buffer (any start / duration, negative or past the end),
+// return immediately for dur <= 0 or non-finite input, and SUM into the mix.
+// Envelopes are cosine (smooth) attack/release segments, each in seconds; if
+// attack + release > dur they are scaled proportionally so the envelope stays
+// within 0..1. Pan law is linear: pan 0 = amp on both channels, pan +1 = left 0.
+// Noise comes from a fixed xorshift64 state seeded by the note start time, so
+// every render is bit-for-bit reproducible.
+//
+// Robustness (no public function traps on bad input):
+//   - mix(seconds, rate): NaN / infinite / <= 0 seconds or rate == 0 -> empty
+//     mix (len 0); finite seconds is clamped to 3600 s, rate to 2 MHz (frames
+//     capped at 2e8).
+//   - NaN / infinite start, dur, amp, freq, attack, release -> ignored (or treated
+//     as 0 for attack/release); pan is clamped to -1..1 (NaN -> centred).
+//   - frequencies are clamped to +/-1e6 Hz; a 0 Hz tone is silent for every wave;
+//     a sweep with a non-positive endpoint glides linearly, otherwise exponentially.
+//   - Mix with mismatched l/r/len lengths uses min(len, l.len(), r.len()) frames.
+//   - non-finite samples (NaN / inf) are skipped by peak() and written as 0.
+//   - write_wav: header rate uses m.rate clamped to 1..2_000_000 (0 -> 44100);
+//     a missing/unwritable path fails with std.sys.IoError (never traps).
+//   - midi_hz clamps n to -200..400 (always finite).
+//   - mixing more than full scale never traps: write_wav scales the whole mix
+//     down to 0.98 peak when peak > 0.98.
+//
+// Extras (not in the stub, additive):
+//   midi_hz(n: i64) -> f64      equal temperament, 69 -> 440.0
+//   add_chord(mut m, start, dur, freqs: [f64], amp, wave, attack, release)
+//       Every voice gets amp / freqs.len() on both channels.
+//   add_chord_pan(mut m, start, dur, freqs: [f64], amp, wave, attack, release, spread)
+//       Voices alternate across -spread..+spread (spread clamped 0..1).
+//   add_noise_pan(mut m, start, dur, amp, attack, release, pan, seed)
+//       Panned / seeded noise (explicit xorshift seed).
+//   add_hat(mut m, start, amp)       bright high-passed noise tick (~60 ms)
+//   add_snare(mut m, start, amp)     noise burst + 180 Hz body (~180 ms)
+//   add_clap(mut m, start, amp)      4 staggered noise bursts (~180 ms)
+//   add_impact(mut m, start, amp)    sub boom (60->30 Hz) + noise burst (~1.4 s)
+//   add_riser(mut m, start, dur, f0, f1, amp)   rising saw sweep + noise wash, full length
+//   rms(m) -> f64                    root-mean-square across both channels
+//
+// Typical 20 s launch cue:
+//   let m = mix(20.0, 44100)
+//   add_kick(mut m, 0.0, 0.9) / add_kick(mut m, 0.5, 0.7) ... on the beat
+//   add_chord(mut m, 0.0, 8.0, [midi_hz(45), midi_hz(52), midi_hz(57), midi_hz(64)],
+//             0.22, Wave.Triangle, 1.2, 2.5)
+//   add_sweep(mut m, 8.0, 4.0, 200.0, 2400.0, 0.12, Wave.Saw, 1.0, 0.3)
+//   add_impact(mut m, 12.0, 0.9)
+//   write_wav(m, "out/cue.wav")?
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum Wave {
+    Sine
+    Square
+    Saw
+    Triangle
+    Noise
+}
+
+// Stereo float mix at `rate` Hz, `len` sample frames. l/r values are nominally -1..1.
+pub struct Mix {
+    pub rate: u64
+    pub len: u64
+    pub l: Vec<f64>
+    pub r: Vec<f64>
+}
+
+const TAU: f64 = 6.283185307179586
+const TWO53: f64 = 9007199254740992.0
+
+// ----------------------------------------------------------------------------
+// small numeric helpers
+// ----------------------------------------------------------------------------
+
+priv fn absf(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn clamp01(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn clampf(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn is_finite(x: f64) -> bool {
+    x == x && absf(x) <= 1.7976931348623157e308
+}
+
+// usable frame count: never trusts m.len / vec lengths to agree
+priv fn frames(m: Mix) -> u64 {
+    let n = m.len
+    if m.l.len() < n { n = m.l.len() }
+    if m.r.len() < n { n = m.r.len() }
+    n
+}
+
+// ----------------------------------------------------------------------------
+// envelopes
+// ----------------------------------------------------------------------------
+
+// Scale attack/release so that attack + release <= dur (proportionally).
+priv fn env_times(dur: f64, attack: f64, release: f64) -> (f64, f64) {
+    let a = if attack > 0.0 && is_finite(attack) { attack } else { 0.0 }
+    let r = if release > 0.0 && is_finite(release) { release } else { 0.0 }
+    let s = a + r
+    if s > dur && s > 0.0 && is_finite(dur) { (a * dur / s, r * dur / s) } else { (a, r) }
+}
+
+// Cosine-segment attack/release envelope at time t in [0, dur], peak 1.0.
+// `a` and `r` must already satisfy a + r <= dur (see env_times).
+priv fn env_at(t: f64, dur: f64, a: f64, r: f64) -> f64 {
+    if t <= 0.0 || t >= dur { return 0.0 }
+    if a > 0.0 && t < a {
+        let u = t / a
+        return clamp01(0.5 - 0.5 * std.f64.cos(std.f64.PI * u))
+    }
+    if r > 0.0 && t > dur - r {
+        let u = (dur - t) / r
+        return clamp01(0.5 - 0.5 * std.f64.cos(std.f64.PI * u))
+    }
+    1.0
+}
+
+// Linear pan law: returns (gain_left, gain_right) for pan in -1..1.
+priv fn pan_gains(pan: f64) -> (f64, f64) {
+    let p = if pan < -1.0 { -1.0 } else if pan > 1.0 { 1.0 } else { pan }
+    let gl = if p > 0.0 { 1.0 - p } else { 1.0 }
+    let gr = if p < 0.0 { 1.0 + p } else { 1.0 }
+    (gl, gr)
+}
+
+// Clip a note spanning [start, start+dur] seconds to a sample range [lo, hi).
+// Returns (lo, hi, s_note) where s_note = start * rate in (fractional) samples.
+priv fn note_window(m: Mix, start: f64, dur: f64) -> (u64, u64, f64) {
+    let rate_f = m.rate.to_f64()
+    let n = frames(m)
+    if n == 0 || rate_f <= 0.0 || dur <= 0.0 || !is_finite(start) || !is_finite(dur) || !is_finite(rate_f) {
+        return (0, 0, 0.0)
+    }
+    let s_note = start * rate_f
+    let e_note = s_note + dur * rate_f
+    if !is_finite(s_note) || !is_finite(e_note) { return (0, 0, 0.0) }
+    if e_note <= 0.0 || s_note >= n.to_f64() { return (0, 0, s_note) }
+    let lo_f = if s_note < 0.0 { 0.0 } else { s_note }
+    let lo_c = lo_f.ceil()
+    let lo: u64 = if lo_c <= 0.0 { 0 } else if lo_c >= n.to_f64() { n } else { lo_c.to_u64() }
+    let hi_c = e_note.ceil()
+    let hi: u64 = if hi_c <= 0.0 { 0 } else if hi_c >= n.to_f64() { n } else { hi_c.to_u64() }
+    if lo >= hi { return (0, 0, s_note) }
+    (lo, hi, s_note)
+}
+
+// ----------------------------------------------------------------------------
+// oscillators
+// ----------------------------------------------------------------------------
+
+priv fn wave_shape(wave: Wave, ph: f64) -> f64 {
+    match wave {
+        .Sine => std.f64.sin(TAU * ph)
+        .Square => if ph < 0.5 { 1.0 } else { 0.0 - 1.0 }
+        .Saw => 2.0 * ph - 1.0
+        .Triangle => 1.0 - 4.0 * absf(ph - 0.5)
+        .Noise => 0.0
+    }
+}
+
+// xorshift64 step, returns next non-zero state.
+priv fn xorshift(x: u64) -> u64 {
+    let s = x ^ (x << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    if s == 0 { 0x2545F4914F6CDD1D } else { s }
+}
+
+// Deterministic seed from a start time + salt (wrapping arithmetic: no traps).
+priv fn seed_from(start: f64, salt: u64) -> u64 {
+    let ms = (start * 1000.0).round().to_i64().to_u64()
+    let h = ms.wrapping_mul(0x9E3779B97F4A7C15) ^ salt.wrapping_mul(0xBF58476D1CE4E5B9)
+    let h2 = h ^ (h >> 30)
+    let h3 = h2.wrapping_mul(0x94D049BB133111EB)
+    let h4 = h3 ^ (h3 >> 31)
+    if h4 == 0 { 0x2545F4914F6CDD1D } else { h4 }
+}
+
+// Wrap phase (in cycles) into [0, 1).
+priv fn wrap_phase(ph: f64) -> f64 {
+    if ph >= 1.0 || ph < 0.0 { std.f64.rem_euclid(ph, 1.0) } else { ph }
+}
+
+// Core oscillator note renderer. f0 == f1 is a fixed pitch; otherwise the
+// frequency glides f0 -> f1 exponentially (when both are positive) or linearly.
+// Phase runs continuously across the whole note (also when the start is
+// clipped), so sweeps and out-of-range notes never click from phase jumps.
+priv fn render_osc(mut m: Mix, start: f64, dur: f64, f0: f64, f1: f64, amp: f64, wave: Wave, attack: f64, release: f64, pan: f64) {
+    if amp == 0.0 || !is_finite(amp) || !is_finite(f0) || !is_finite(f1) { return }
+    let c0 = clampf(f0, -1000000.0, 1000000.0)
+    let c1 = clampf(f1, -1000000.0, 1000000.0)
+    if c0 == 0.0 && c1 == 0.0 { return }
+    let (lo, hi, s_note) = note_window(m, start, dur)
+    if lo >= hi { return }
+    let rate_f = m.rate.to_f64()
+    let (ea, er) = env_times(dur, attack, release)
+    let (gl, gr) = pan_gains(pan)
+    let dt = 1.0 / rate_f
+    let t0 = (lo.to_f64() - s_note) / rate_f
+    let fixed = c0 == c1
+    let expo = c0 > 0.0 && c1 > 0.0 && !fixed
+    let ratio = if expo { c1 / c0 } else { 1.0 }
+    let k = if expo { std.f64.ln(ratio) / dur } else { 0.0 }
+    // phase (cycles) at t = t0
+    let ph0 = if fixed {
+        c0 * t0
+    } else if expo {
+        c0 * (std.f64.exp(k * t0) - 1.0) / k
+    } else {
+        c0 * t0 + 0.5 * (c1 - c0) * t0 * t0 / dur
+    }
+    let ph = wrap_phase(ph0)
+    let lin_slope = if fixed || expo { 0.0 } else { (c1 - c0) / dur }
+    let idx_l = m.l.items.slice_mut(0, m.l.len())
+    let idx_r = m.r.items.slice_mut(0, m.r.len())
+    loop (i: u64 = lo, p: f64 = ph) {
+        if i >= hi { break }
+        let t = (i.to_f64() - s_note) * dt
+        let e = env_at(t, dur, ea, er) * amp
+        let s = wave_shape(wave, p) * e
+        idx_l[i] += s * gl
+        idx_r[i] += s * gr
+        let f = if fixed {
+            c0
+        } else if expo {
+            clampf(c0 * std.f64.exp(k * t), -1000000.0, 1000000.0)
+        } else {
+            clampf(c0 + lin_slope * t, 0.0, 1000000.0)
+        }
+        continue(i + 1, wrap_phase(p + f * dt))
+    }
+}
+
+// Core noise note renderer with explicit seed + pan. Deterministic xorshift64.
+priv fn render_noise(mut m: Mix, start: f64, dur: f64, amp: f64, attack: f64, release: f64, pan: f64, seed: u64) {
+    if amp == 0.0 || !is_finite(amp) { return }
+    let (lo, hi, s_note) = note_window(m, start, dur)
+    if lo >= hi { return }
+    let rate_f = m.rate.to_f64()
+    let dt = 1.0 / rate_f
+    let (ea, er) = env_times(dur, attack, release)
+    let (gl, gr) = pan_gains(pan)
+    let idx_l = m.l.items.slice_mut(0, m.l.len())
+    let idx_r = m.r.items.slice_mut(0, m.r.len())
+    // advance the generator over any skipped prefix so the noise depends only
+    // on the note parameters, not on where the buffer happens to clip it
+    let pre = lo.to_i64()
+    let st0 = loop (j: i64 = 0, s: u64 = seed) {
+        if j >= pre { break s }
+        continue(j + 1, xorshift(s))
+    }
+    loop (i: u64 = lo, st: u64 = st0) {
+        if i >= hi { break }
+        let t = (i.to_f64() - s_note) * dt
+        let e = env_at(t, dur, ea, er) * amp
+        let ns = xorshift(st)
+        let r = ((ns >> 11).to_f64() / TWO53) * 2.0 - 1.0
+        let v = r * e
+        idx_l[i] += v * gl
+        idx_r[i] += v * gr
+        continue(i + 1, ns)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// public: allocation / level
+// ----------------------------------------------------------------------------
+
+pub fn mix(seconds: f64, rate: u64) -> Mix {
+    // NaN / <= 0 seconds or rate == 0 -> empty; clamp to 3600 s and 2e8 frames.
+    let n: u64 = if seconds > 0.0 && is_finite(seconds) && rate > 0 {
+        let secs = if seconds > 3600.0 { 3600.0 } else { seconds }
+        let cr: u64 = if rate > 2000000 { 2000000 } else { rate }
+        let rf = cr.to_f64()
+        let f = (secs * rf).round()
+        if f <= 0.0 { 0 } else if f > 2.0e8 { 200000000 } else { f.to_u64() }
+    } else { 0 }
+    let l = Vec.with_capacity<f64>(n)
+    let r = Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        l.push(0.0)
+        r.push(0.0)
+    }
+    Mix { rate: rate, len: n, l: l, r: r }
+}
+
+pub fn set_gain(mut m: Mix, gain: f64) {
+    if gain != gain { return }
+    let n = frames(m)
+    for i in 0..n {
+        m.l[i] *= gain
+        m.r[i] *= gain
+    }
+}
+
+pub fn peak(m: Mix) -> f64 {
+    let n = frames(m)
+    let mut_pk = 0.0
+    for i in 0..n {
+        let vl = m.l[i]
+        let vr = m.r[i]
+        let a = if is_finite(vl) { absf(vl) } else { 0.0 }
+        let b = if is_finite(vr) { absf(vr) } else { 0.0 }
+        if a > mut_pk { mut_pk = a }
+        if b > mut_pk { mut_pk = b }
+    }
+    mut_pk
+}
+
+pub fn rms(m: Mix) -> f64 {
+    let n = frames(m)
+    if n == 0 { return 0.0 }
+    let acc = 0.0
+    for i in 0..n {
+        let vl = m.l[i]
+        let vr = m.r[i]
+        if is_finite(vl) { acc += vl * vl }
+        if is_finite(vr) { acc += vr * vr }
+    }
+    std.f64.sqrt(acc / (2.0 * n.to_f64()))
+}
+
+// ----------------------------------------------------------------------------
+// public: tones, sweeps, noise
+// ----------------------------------------------------------------------------
+
+// Add a tone. `attack`/`release` are envelope times in seconds. Pan -1 (left) .. 1 (right).
+pub fn add_tone(mut m: Mix, start: f64, dur: f64, freq: f64, amp: f64, wave: Wave, attack: f64, release: f64) {
+    add_tone_pan(mut m, start, dur, freq, amp, wave, attack, release, 0.0)
+}
+
+pub fn add_tone_pan(mut m: Mix, start: f64, dur: f64, freq: f64, amp: f64, wave: Wave, attack: f64, release: f64, pan: f64) {
+    match wave {
+        .Noise => render_noise(mut m, start, dur, amp, attack, release, pan, seed_from(start, 1))
+        _ => render_osc(mut m, start, dur, freq, freq, amp, wave, attack, release, pan)
+    }
+}
+
+// Frequency sweep f0 -> f1 (exponential glide when both > 0, else linear) over dur seconds.
+pub fn add_sweep(mut m: Mix, start: f64, dur: f64, f0: f64, f1: f64, amp: f64, wave: Wave, attack: f64, release: f64) {
+    match wave {
+        .Noise => render_noise(mut m, start, dur, amp, attack, release, 0.0, seed_from(start, 2))
+        _ => render_osc(mut m, start, dur, f0, f1, amp, wave, attack, release, 0.0)
+    }
+}
+
+pub fn add_noise(mut m: Mix, start: f64, dur: f64, amp: f64, attack: f64, release: f64) {
+    render_noise(mut m, start, dur, amp, attack, release, 0.0, seed_from(start, 0))
+}
+
+// Panned noise with an explicit xorshift seed (0 is replaced by a fixed non-zero state).
+pub fn add_noise_pan(mut m: Mix, start: f64, dur: f64, amp: f64, attack: f64, release: f64, pan: f64, seed: u64) {
+    let s = if seed == 0 { 0x2545F4914F6CDD1D } else { seed }
+    render_noise(mut m, start, dur, amp, attack, release, pan, s)
+}
+
+// ----------------------------------------------------------------------------
+// public: drums and impacts
+// ----------------------------------------------------------------------------
+
+// Exponential pitch/amplitude thump shared by kick and impact.
+// frequency: f_bot + (f_top - f_bot) * exp(-t / pitch_tau)
+// amplitude: exp(-t / amp_tau), 2.5 ms attack ramp, release at the tail.
+priv fn render_thump(mut m: Mix, start: f64, amp: f64, f_top: f64, f_bot: f64, pitch_tau: f64, amp_tau: f64, dur: f64, pan: f64) {
+    if amp == 0.0 || !is_finite(amp) { return }
+    let (lo, hi, s_note) = note_window(m, start, dur)
+    if lo >= hi { return }
+    let rate_f = m.rate.to_f64()
+    let dt = 1.0 / rate_f
+    let (gl, gr) = pan_gains(pan)
+    let atk = 0.0025
+    let rel = 0.025
+    let idx_l = m.l.items.slice_mut(0, m.l.len())
+    let idx_r = m.r.items.slice_mut(0, m.r.len())
+    // phase at t0: integral of f_bot*t + (f_top-f_bot)*pitch_tau*(1-exp(-t/pitch_tau)), plus 0.25 cycle
+    // so the waveform starts at its peak (cosine thump, no dead ramp-in).
+    let t0 = (lo.to_f64() - s_note) * dt
+    let ph0 = f_bot * t0 + (f_top - f_bot) * pitch_tau * (1.0 - std.f64.exp(0.0 - t0 / pitch_tau)) + 0.25
+    let ph = wrap_phase(ph0)
+    loop (i: u64 = lo, p: f64 = ph) {
+        if i >= hi { break }
+        let t = (i.to_f64() - s_note) * dt
+        let a_lin = if t < atk { t / atk } else if t > dur - rel { (dur - t) / rel } else { 1.0 }
+        let a = clamp01(a_lin) * std.f64.exp(0.0 - t / amp_tau) * amp
+        let v = std.f64.sin(TAU * p) * a
+        idx_l[i] += v * gl
+        idx_r[i] += v * gr
+        let f = f_bot + (f_top - f_bot) * std.f64.exp(0.0 - t / pitch_tau)
+        continue(i + 1, wrap_phase(p + f * dt))
+    }
+}
+
+// Synth kick drum: pitched-down sine thump. `start` in seconds, amp 0..1.
+pub fn add_kick(mut m: Mix, start: f64, amp: f64) {
+    render_thump(mut m, start, amp, 120.0, 45.0, 0.035, 0.115, 0.45, 0.0)
+}
+
+// Filtered, exponentially decaying noise burst (used by hat / snare / clap / impact).
+// `bright` 0..1 is a high-pass (sample differencing) amount; `lp` 0..0.95 smooths
+// the result (0 = no low-pass, 0.8 = ~4 kHz).
+priv fn render_burst(mut m: Mix, start: f64, dur: f64, amp: f64, tau: f64, pan: f64, seed: u64, bright: f64, lp: f64) {
+    if amp == 0.0 || !is_finite(amp) { return }
+    let (lo, hi, s_note) = note_window(m, start, dur)
+    if lo >= hi { return }
+    let rate_f = m.rate.to_f64()
+    let dt = 1.0 / rate_f
+    let (gl, gr) = pan_gains(pan)
+    let atk = 0.0008
+    let rel = 0.005
+    let idx_l = m.l.items.slice_mut(0, m.l.len())
+    let idx_r = m.r.items.slice_mut(0, m.r.len())
+    let b = clamp01(bright)
+    let lp_c = if lp < 0.0 { 0.0 } else if lp > 0.95 { 0.95 } else { lp }
+    let pre = lo.to_i64()
+    let st0 = loop (j: i64 = 0, s: u64 = seed) {
+        if j >= pre { break s }
+        continue(j + 1, xorshift(s))
+    }
+    loop (i: u64 = lo, st: u64 = st0, px: f64 = 0.0, ly: f64 = 0.0) {
+        if i >= hi { break }
+        let t = (i.to_f64() - s_note) * dt
+        let a_lin = if t < atk { t / atk } else if t > dur - rel { (dur - t) / rel } else { 1.0 }
+        let a = clamp01(a_lin) * std.f64.exp(0.0 - t / tau) * amp
+        let ns = xorshift(st)
+        let r = ((ns >> 11).to_f64() / TWO53) * 2.0 - 1.0
+        let hp = r - px * b
+        let y = hp * (1.0 - lp_c) + ly * lp_c
+        let v = y * a
+        idx_l[i] += v * gl
+        idx_r[i] += v * gr
+        continue(i + 1, ns, r, y)
+    }
+}
+
+// Short bright high-passed noise tick (~60 ms) — hi-hat.
+pub fn add_hat(mut m: Mix, start: f64, amp: f64) {
+    render_burst(mut m, start, 0.06, amp, 0.013, 0.0, seed_from(start, 11), 1.0, 0.0)
+}
+
+// Snare: high-passed noise burst plus a short 180 Hz body.
+pub fn add_snare(mut m: Mix, start: f64, amp: f64) {
+    render_burst(mut m, start, 0.18, amp * 0.85, 0.055, 0.0, seed_from(start, 17), 1.0, 0.45)
+    render_thump(mut m, start, amp * 0.45, 190.0, 175.0, 0.02, 0.045, 0.12, 0.0)
+}
+
+// Clap: four staggered high-passed noise bursts with a short tail.
+pub fn add_clap(mut m: Mix, start: f64, amp: f64) {
+    let s1 = seed_from(start, 23)
+    render_burst(mut m, start, 0.05, amp * 0.7, 0.012, 0.0, xorshift(s1), 1.0, 0.35)
+    render_burst(mut m, start + 0.011, 0.05, amp * 0.6, 0.012, 0.0, xorshift(xorshift(s1)), 1.0, 0.35)
+    render_burst(mut m, start + 0.023, 0.05, amp * 0.7, 0.014, 0.0, s1, 1.0, 0.35)
+    render_burst(mut m, start + 0.035, 0.18, amp * 0.55, 0.06, 0.0, xorshift(s1 ^ 0x5555), 1.0, 0.4)
+}
+
+// Impact: low sine boom (~60 -> 30 Hz, ~1.2 s decay) plus a noise burst.
+pub fn add_impact(mut m: Mix, start: f64, amp: f64) {
+    render_thump(mut m, start, amp, 62.0, 30.0, 0.10, 0.42, 1.4, 0.0)
+    render_burst(mut m, start, 0.55, amp * 0.45, 0.16, 0.0, seed_from(start, 31), 0.35, 0.88)
+}
+
+// Risers: rising saw sweep plus a noise wash, with a full-length rise and a
+// short release so the cut lands on the beat.
+pub fn add_riser(mut m: Mix, start: f64, dur: f64, f0: f64, f1: f64, amp: f64) {
+    if !(dur > 0.0) || !is_finite(dur) || !is_finite(amp) || amp == 0.0 || !is_finite(f0) || !is_finite(f1) || !is_finite(start) { return }
+    let atk = dur * 0.97
+    let rel = dur * 0.03
+    render_osc(mut m, start, dur, f0, f1, amp, Wave.Saw, atk, rel, 0.0)
+    render_noise(mut m, start, dur, amp * 0.35, atk, rel, 0.0, seed_from(start, 2))
+}
+
+// ----------------------------------------------------------------------------
+// public: musical helpers
+// ----------------------------------------------------------------------------
+
+// Equal-temperament pitch: MIDI note 69 -> 440 Hz.
+pub fn midi_hz(n: i64) -> f64 {
+    let c = if n < -200 { -200i64 } else if n > 400 { 400i64 } else { n }
+    440.0 * std.f64.exp2((c.to_f64() - 69.0) / 12.0)
+}
+
+// Chord on both channels. `amp` is the total voice budget: each voice gets amp / len.
+pub fn add_chord(mut m: Mix, start: f64, dur: f64, freqs: [f64], amp: f64, wave: Wave, attack: f64, release: f64) {
+    add_chord_pan(mut m, start, dur, freqs, amp, wave, attack, release, 0.0)
+}
+
+// Chord with stereo spread: voice k pan = spread * (-1 + 2*k/(n-1)) for n > 1.
+pub fn add_chord_pan(mut m: Mix, start: f64, dur: f64, freqs: [f64], amp: f64, wave: Wave, attack: f64, release: f64, spread: f64) {
+    let n = freqs.len()
+    if n == 0 { return }
+    let per = amp / n.to_f64()
+    let sp = if spread < 0.0 { 0.0 } else if spread > 1.0 { 1.0 } else { spread }
+    for k in 0..n {
+        let pan = if n > 1 { sp * (0.0 - 1.0 + 2.0 * k.to_f64() / (n - 1).to_f64()) } else { 0.0 }
+        add_tone_pan(mut m, start, dur, freqs[k], per, wave, attack, release, pan)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// WAV writer
+// ----------------------------------------------------------------------------
+
+priv fn quant16(v: f64) -> u16 {
+    let x = if !is_finite(v) { 0.0 } else if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { v }
+    let q = std.f64.round(x * 32767.0).to_i64()
+    let qi = if q < -32768 { -32768 } else if q > 32767 { 32767 } else { q }
+    qi.to_u16()
+}
+
+// Writes 16-bit PCM stereo WAV. Scales the whole mix down to 0.98 peak when
+// peak > 0.98 (and clamps every sample to [-1, 1]) so the file never wraps.
+pub fn write_wav(m: Mix, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = frames(m)
+    let pk = peak(m)
+    let g = if pk > 0.98 { 0.98 / pk } else { 1.0 }
+    // valid header rate: 0 -> 44100, clamp to 2 MHz so byte rate fits u32
+    let hrate: u64 = if m.rate == 0 { 44100 } else if m.rate > 2000000 { 2000000 } else { m.rate }
+    let data_bytes = n * 4
+    let b = std.bytes.Bytes.with_capacity(44 + data_bytes)
+    b.push_str("RIFF")
+    b.push_u32_le((36 + data_bytes).to_u32())
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(2)
+    b.push_u32_le(hrate.to_u32())
+    b.push_u32_le((hrate * 4).to_u32())
+    b.push_u16_le(4)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(data_bytes.to_u32())
+    for i in 0..n {
+        let sl = m.l[i] * g
+        let sr = m.r[i] * g
+        b.push_u16_le(quant16(sl))
+        b.push_u16_le(quant16(sr))
+    }
+    std.sys.Fs.write(path, b.into_vec())?
+}
+
+// ============================================================================
+// CINEMATIC EXTRAS (additive to the frozen contract above)
+// ============================================================================
+//
+//   struct WavData { rate: u64, len: u64, l: Vec<f64>, r: Vec<f64> }
+//       Decoded 16-bit PCM WAV held as float frames (-1..1). Mono files fill
+//       both l and r with the same samples.
+//
+//   add_reverb(mut m, wet, decay)
+//       Schroeder/Freeverb-style reverb: 8 parallel damped comb filters feeding
+//       4 series (flat-magnitude) allpasses per channel, all delay lengths
+//       scaled to m.rate. Both channels share the same comb bank (equal gain
+//       for steady tones, L/R stay balanced); the right channel's allpass
+//       delays are offset +23 samples (scaled) to decorrelate L/R into stereo.
+//       `decay` is the RT60 in seconds (clamped 0.05..12); `wet` 0..1 is ADDED
+//       on top of the dry mix. The mono reverb send is 0.5*(l+r); the wet
+//       signal is soft-saturated (knee 0.5), so it is bounded by wet in
+//       amplitude (never runaway, never NaN). wet <= 0 / decay <= 0 /
+//       non-finite -> no-op.
+//
+//   add_delay(mut m, time_s, feedback, wet)
+//       Ping-pong stereo delay: echo 1 on the left at time_s, echo 2 on the
+//       right at 2*time_s, ... feedback clamped 0..0.95, wet 0..1 added on top
+//       of the dry mix. The delay line is gently saturated, so echoes stay
+//       within +/-1 and the added peak is at most wet. time_s <= 0 / non-finite
+//       / longer than the buffer -> no-op.
+//
+//   add_pad(mut m, start, dur, freqs, amp, attack, release, detune_cents)
+//       Warm stereo pad chord: 3 detuned voices per note (-detune, 0, +detune
+//       cents) panned left / centre / right, each a 42% saw + 58% triangle
+//       blend with golden-ratio start phases, cosine attack/release. `amp` is
+//       a power-sum budget: each of the 3*freqs.len() voices gets
+//       amp / sqrt(voices), so the detuned stack has RMS ~ 0.4-0.5 * amp and
+//       peaks around 1.2-2.2 * amp (measured: 1 note ~ 1.3x, 6-note chord ~
+//       2x). Frequencies <= 0, non-finite or above 0.42*rate are skipped;
+//       detune clamped 0..100; NaN amp / detune or empty freqs -> no-op.
+//
+//   add_bell(mut m, start, freq, dur, amp, pan)
+//       Celesta-like bell: 5 inharmonic partials at 1.0, 2.01, 2.76, 3.4, 5.4
+//       times freq with per-partial exponential decays (higher partials die
+//       faster; the 2.01 partial beats slowly against the fundamental).
+//       Peak <= amp; partials above Nyquist are skipped.
+//
+//   add_boom(mut m, start, amp)
+//       Big cinematic sub drop: 74 -> 27 Hz body with a ~0.7 s decay (2.6 s
+//       tail) + short mid thud + stereo low-passed rumble. Peak ~ amp.
+//
+//   add_crash(mut m, start, amp)
+//       Stereo bright noise crash (~1.25 s decay) plus a short mid burst.
+//       Peak up to ~1.5*amp (noise crest); finite, never traps.
+//
+//   add_heartbeat(mut m, start, amp)
+//       Lub-dub: 104 -> 52 Hz thump at `start` plus a softer 86 -> 46 Hz thump
+//       0.24 s later. Peak <= amp.
+//
+//   add_whisper(mut m, start, dur, amp, pan, formant_hz)
+//       Breathy band-passed noise (Chamberlin state-variable filter) whose
+//       formant drifts slowly around formant_hz (60 Hz..0.24*rate) with a
+//       syllable-like amplitude wobble. Deterministic (seed from start + pan).
+//       Peak <= amp. For wind use low formants (200-600 Hz), for whispers
+//       900-2500 Hz; two calls with pan -0.5 / +0.5 give a wide stereo bed.
+//
+//   read_wav(path) -> WavData needs { std.sys.Fs } fails { std.sys.IoError }
+//       Reads a RIFF/WAVE 16-bit PCM file (mono or stereo, any rate 1..2 MHz),
+//       skipping unknown chunks. A malformed/unsupported file yields an empty
+//       WavData (len 0) instead of failing; only I/O errors fail.
+//
+//   add_wav(mut m, wav, start, gain, pan)
+//       Mixes a WavData into the mix at `start` seconds, linearly resampling
+//       from wav.rate to m.rate, scaled by gain and balanced by pan (linear
+//       pan law). Clipped to the mix bounds; empty wav / NaN args -> no-op.
+//
+//   apply_fade(mut m, fade_in, fade_out_start, fade_out_end)
+//       Cosine fade-in over [0, fade_in] and cosine fade-out from
+//       fade_out_start to fade_out_end (silent afterwards).
+//   normalize(mut m, target)
+//       Scales the whole mix so peak(m) == target (clamped to 0..1); silent
+//       mix or non-positive/non-finite target -> no-op.
+//   soft_clip(mut m, threshold)
+//       Smooth-knee soft clipper (knee = threshold in 0.05..0.999): identity
+//       below the knee, then an exponential knee approaching +/-1. NaN samples
+//       become 0, infinities clamp to +/-1. Non-finite threshold -> no-op.
+// ============================================================================
+
+// Soft saturation: identity for |x| <= knee, then a smooth exponential knee
+// that approaches +/-1 asymptotically. NaN -> 0, +/-inf -> +/-1.
+priv fn soft_sat(x: f64, knee: f64) -> f64 {
+    if x != x { return 0.0 }
+    let k = clampf(knee, 0.0, 0.999)
+    let a = absf(x)
+    if a <= k { return x }
+    let span = 1.0 - k
+    let y = k + span * (1.0 - std.f64.exp(0.0 - (a - k) / span))
+    if x < 0.0 { 0.0 - y } else { y }
+}
+
+// ----------------------------------------------------------------------------
+// public: ping-pong delay
+// ----------------------------------------------------------------------------
+
+pub fn add_delay(mut m: Mix, time_s: f64, feedback: f64, wet: f64) {
+    if !is_finite(time_s) || !is_finite(feedback) || !is_finite(wet) { return }
+    let w = clamp01(wet)
+    if w <= 0.0 { return }
+    let n = frames(m)
+    if n == 0 || m.rate == 0 { return }
+    let rate_f = m.rate.to_f64()
+    let d_raw = clampf(time_s, 0.0, 30.0) * rate_f
+    if !is_finite(d_raw) { return }
+    let d_f = d_raw.round()
+    if d_f < 1.0 { return }
+    let dlen = d_f.to_u64()
+    if dlen >= n { return }
+    let fb = clampf(feedback, 0.0, 0.95)
+    let bl = Vec.with_capacity<f64>(dlen)
+    let br = Vec.with_capacity<f64>(dlen)
+    for _ in 0..dlen {
+        bl.push(0.0)
+        br.push(0.0)
+    }
+    let sl = m.l.items.slice_mut(0, n)
+    let sr = m.r.items.slice_mut(0, n)
+    loop (i: u64 = 0, idx: u64 = 0) {
+        if i >= n { break }
+        let x = 0.5 * (sl[i] + sr[i])
+        let el = bl[idx]
+        let er = br[idx]
+        bl[idx] = soft_sat(x + fb * er, 0.9)
+        br[idx] = el
+        sl[i] += w * el
+        sr[i] += w * er
+        let ni = idx + 1
+        continue(i + 1, if ni >= dlen { 0 } else { ni })
+    }
+}
+
+// ----------------------------------------------------------------------------
+// public: reverb
+// ----------------------------------------------------------------------------
+
+priv fn scaled_len(base: u64, ratio: f64, extra: f64) -> u64 {
+    let v = (base.to_f64() * ratio + extra).round()
+    if v < 1.0 { 1 } else { v.to_u64() }
+}
+
+// One channel of a Schroeder reverb bank: 8 parallel damped combs into 4
+// series allpasses, all delay lengths scaled to the mix rate. The comb bank is
+// identical in both channels (so steady tones get the same gain left and
+// right); `ap_extra` shifts only the allpass lengths, which decorrelates the
+// channels into stereo without touching the magnitude response.
+// Adds wet * soft_sat(reverb(xin)) to sig.
+priv fn reverb_bank(mut sig: [f64], xin: [f64], ap_extra: f64, rt: f64, rate_f: f64, wet: f64) {
+    let n = sig.len()
+    if xin.len() < n || n == 0 { return }
+    let ratio = rate_f / 44100.0
+    let cb: [u64] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617]
+    let ab: [u64] = [556, 441, 341, 225]
+    let nc = 8
+    let na = 4
+    let clen = Vec.with_capacity<u64>(nc)
+    let coff = Vec.with_capacity<u64>(nc)
+    let cg = Vec.with_capacity<f64>(nc)
+    let cidx = Vec.with_capacity<u64>(nc)
+    let cst = Vec.with_capacity<f64>(nc)
+    let ctot: u64 = 0
+    for k in 0..nc {
+        let l = scaled_len(cb[k], ratio, 0.0)
+        clen.push(l)
+        coff.push(ctot)
+        ctot += l
+        // per-comb feedback for the requested RT60 (60 dB decay in rt seconds)
+        let g = std.f64.exp(0.0 - 6.907755 * (l.to_f64() / rate_f) / rt)
+        cg.push(clampf(g, 0.0, 0.985))
+        cidx.push(0)
+        cst.push(0.0)
+    }
+    let cbuf = Vec.with_capacity<f64>(ctot)
+    for _ in 0..ctot { cbuf.push(0.0) }
+    let alen = Vec.with_capacity<u64>(na)
+    let aoff = Vec.with_capacity<u64>(na)
+    let aidx = Vec.with_capacity<u64>(na)
+    let atot: u64 = 0
+    for k in 0..na {
+        let l = scaled_len(ab[k], ratio, ap_extra)
+        alen.push(l)
+        aoff.push(atot)
+        atot += l
+        aidx.push(0)
+    }
+    let abuf = Vec.with_capacity<f64>(atot)
+    for _ in 0..atot { abuf.push(0.0) }
+    let damp = 0.24
+    let omd = 1.0 - damp
+    // 0.5 / nc keeps the summed reverb roughly at the dry loudness for dense
+    // material while still letting resonant tones bloom under soft_sat.
+    let inv_nc = 0.5 / nc.to_f64()
+    let ap_fb = 0.5
+    for i in 0..n {
+        let x = xin[i]
+        let acc: f64 = 0.0
+        for k in 0..nc {
+            let base = coff[k]
+            let idx = cidx[k]
+            let out = cbuf[base + idx]
+            let st = out * omd + cst[k] * damp
+            cst[k] = st
+            cbuf[base + idx] = soft_sat(x + st * cg[k], 0.95)
+            let ni = idx + 1
+            cidx[k] = if ni >= clen[k] { 0 } else { ni }
+            acc += out
+        }
+        let y: f64 = acc * inv_nc
+        for a in 0..na {
+            // Schroeder allpass (flat magnitude): v[n] = y + g*v[n-D],
+            // out[n] = v[n-D] - g*v[n]
+            let base = aoff[a]
+            let idx = aidx[a]
+            let w = abuf[base + idx]
+            let v = y + ap_fb * w
+            abuf[base + idx] = soft_sat(v, 0.95)
+            let o = w - ap_fb * v
+            let ni = idx + 1
+            aidx[a] = if ni >= alen[a] { 0 } else { ni }
+            y = o
+        }
+        sig[i] += wet * soft_sat(y, 0.5)
+    }
+}
+
+pub fn add_reverb(mut m: Mix, wet: f64, decay: f64) {
+    if !is_finite(wet) || !is_finite(decay) { return }
+    let w = clamp01(wet)
+    if w <= 0.0 || decay <= 0.0 { return }
+    let n = frames(m)
+    if n == 0 || m.rate == 0 { return }
+    let rate_f = m.rate.to_f64()
+    let rt = clampf(decay, 0.05, 12.0)
+    let xin = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        xin.push(0.5 * (m.l[i] + m.r[i]))
+    }
+    let xinv: [f64] = xin.view_of()
+    let ls = m.l.items.slice_mut(0, n)
+    reverb_bank(mut ls, xinv, 0.0, rt, rate_f, w)
+    let rs = m.r.items.slice_mut(0, n)
+    reverb_bank(mut rs, xinv, 23.0 * (rate_f / 44100.0), rt, rate_f, w)
+}
+
+// ----------------------------------------------------------------------------
+// public: pad, bell, boom, crash, heartbeat, whisper
+// ----------------------------------------------------------------------------
+
+// Stereo detuned pad: 3 voices per note (-detune, 0, +detune cents) panned
+// left / centre / right, saw + triangle blend, cosine attack/release.
+// `amp` is the total peak budget over all voices.
+pub fn add_pad(mut m: Mix, start: f64, dur: f64, freqs: [f64], amp: f64, attack: f64, release: f64, detune_cents: f64) {
+    if amp == 0.0 || !is_finite(amp) || !is_finite(detune_cents) { return }
+    if freqs.len() == 0 { return }
+    let (lo, hi, s_note) = note_window(m, start, dur)
+    if lo >= hi { return }
+    let rate_f = m.rate.to_f64()
+    if rate_f <= 0.0 { return }
+    let dt = 1.0 / rate_f
+    let (ea, er) = env_times(dur, attack, release)
+    let det = clampf(absf(detune_cents), 0.0, 100.0)
+    let fmax = rate_f * 0.42
+    let vf = Vec.with_capacity<f64>(freqs.len() * 3)
+    let vgl = Vec.with_capacity<f64>(freqs.len() * 3)
+    let vgr = Vec.with_capacity<f64>(freqs.len() * 3)
+    let vpo = Vec.with_capacity<f64>(freqs.len() * 3)
+    for k in 0..freqs.len() {
+        let f = absf(freqs[k])
+        if !is_finite(f) || f < 1.0 || f > fmax { continue }
+        for v in 0..3 {
+            let off = v.to_f64() - 1.0
+            let fv = f * std.f64.exp2(off * det / 1200.0)
+            let (gl, gr) = pan_gains(off * 0.62)
+            // golden-ratio start phases: voices never align coherently at onset
+            let po = std.f64.fract(vf.len().to_f64() * 0.6180339887498949 + 0.17)
+            vf.push(fv)
+            vgl.push(gl)
+            vgr.push(gr)
+            vpo.push(po)
+        }
+    }
+    let nv = vf.len()
+    if nv == 0 { return }
+    // power-sum budget: detuned voices add incoherently, so RMS ~ 0.55 * amp
+    let per = amp / std.f64.sqrt(nv.to_f64())
+    let sl = m.l.items.slice_mut(0, m.l.len())
+    let sr = m.r.items.slice_mut(0, m.r.len())
+    for i in lo..hi {
+        let t = (i.to_f64() - s_note) * dt
+        let e = env_at(t, dur, ea, er) * per
+        if e != 0.0 {
+            for v in 0..nv {
+                let ph = std.f64.fract(vf[v] * t + vpo[v])
+                let saw = 2.0 * ph - 1.0
+                let tri = 1.0 - 4.0 * absf(ph - 0.5)
+                let s = (saw * 0.42 + tri * 0.58) * e
+                sl[i] += s * vgl[v]
+                sr[i] += s * vgr[v]
+            }
+        }
+    }
+}
+
+// Inharmonic bell (celesta-like): partials at 1.0, 2.01, 2.76, 3.4, 5.4 times
+// freq with per-partial exponential decays. Peak <= amp.
+pub fn add_bell(mut m: Mix, start: f64, freq: f64, dur: f64, amp: f64, pan: f64) {
+    if amp == 0.0 || !is_finite(amp) || !is_finite(freq) { return }
+    let (lo, hi, s_note) = note_window(m, start, dur)
+    if lo >= hi { return }
+    let rate_f = m.rate.to_f64()
+    if rate_f <= 0.0 { return }
+    let dt = 1.0 / rate_f
+    let f0 = absf(freq)
+    if f0 < 1.0 || f0 > 1000000.0 { return }
+    let (gl, gr) = pan_gains(pan)
+    let ratios: [f64] = [1.0, 2.01, 2.76, 3.4, 5.4]
+    let pamp: [f64] = [0.50, 0.24, 0.15, 0.12, 0.07]
+    let pdec: [f64] = [1.0, 0.72, 0.55, 0.40, 0.28]
+    let asum = 1.08
+    let tau0 = dur / 4.6
+    let atk = 0.003
+    let rel = if dur * 0.2 < 0.03 { dur * 0.2 } else { 0.03 }
+    let sl = m.l.items.slice_mut(0, m.l.len())
+    let sr = m.r.items.slice_mut(0, m.r.len())
+    let t0 = (lo.to_f64() - s_note) * dt
+    let fmax = rate_f * 0.45
+    for p in 0..5 {
+        let fp = f0 * ratios[p]
+        if fp >= fmax { continue }
+        let tau = tau0 * pdec[p]
+        if tau <= 0.0 { continue }
+        let dec = std.f64.exp(0.0 - dt / tau)
+        let a0 = amp * pamp[p] / asum
+        if a0 <= 0.0 { continue }
+        let a_init = a0 * std.f64.exp(0.0 - t0 / tau)
+        let ph0 = wrap_phase(fp * t0)
+        let dph = fp * dt
+        let cutoff = a0 * 1.0e-5
+        loop (i: u64 = lo, aa: f64 = a_init, pp: f64 = ph0) {
+            if i >= hi { break }
+            if aa < cutoff { break }
+            let t = (i.to_f64() - s_note) * dt
+            let e = if t < atk { clamp01(t / atk) } else if t > dur - rel { clamp01((dur - t) / rel) } else { 1.0 }
+            let v = std.f64.sin(TAU * pp) * aa * e
+            sl[i] += v * gl
+            sr[i] += v * gr
+            continue(i + 1, aa * dec, wrap_phase(pp + dph))
+        }
+    }
+}
+
+// Big cinematic sub drop: 74 -> 27 Hz body (2.6 s), short mid thud, stereo
+// low-passed rumble. Peak ~ amp.
+pub fn add_boom(mut m: Mix, start: f64, amp: f64) {
+    if amp == 0.0 || !is_finite(amp) || !is_finite(start) { return }
+    render_thump(mut m, start, amp * 0.80, 74.0, 27.0, 0.17, 0.70, 2.6, 0.0)
+    render_thump(mut m, start, amp * 0.22, 185.0, 100.0, 0.045, 0.16, 0.6, 0.0)
+    render_burst(mut m, start, 1.7, amp * 0.30, 0.55, -0.4, seed_from(start, 41), 0.12, 0.93)
+    render_burst(mut m, start, 1.7, amp * 0.30, 0.55, 0.4, seed_from(start, 43), 0.12, 0.93)
+}
+
+// Stereo bright noise crash (~1.25 s) plus a short mid burst.
+pub fn add_crash(mut m: Mix, start: f64, amp: f64) {
+    if amp == 0.0 || !is_finite(amp) || !is_finite(start) { return }
+    render_burst(mut m, start, 1.25, amp * 0.50, 0.28, -0.5, seed_from(start, 53), 0.93, 0.2)
+    render_burst(mut m, start, 1.25, amp * 0.50, 0.28, 0.5, seed_from(start, 59), 0.93, 0.2)
+    render_burst(mut m, start, 0.55, amp * 0.30, 0.11, 0.0, seed_from(start, 61), 0.55, 0.6)
+}
+
+// Heartbeat lub-dub: thump at `start` plus a softer thump 0.24 s later.
+pub fn add_heartbeat(mut m: Mix, start: f64, amp: f64) {
+    if amp == 0.0 || !is_finite(amp) || !is_finite(start) { return }
+    render_thump(mut m, start, amp * 0.92, 104.0, 52.0, 0.045, 0.085, 0.30, 0.0)
+    render_thump(mut m, start + 0.24, amp * 0.52, 86.0, 46.0, 0.040, 0.064, 0.24, 0.0)
+}
+
+// Breathy band-passed noise with a slowly drifting formant and syllable-like
+// amplitude wobble. Peak <= amp, deterministic (seed from start + pan).
+pub fn add_whisper(mut m: Mix, start: f64, dur: f64, amp: f64, pan: f64, formant_hz: f64) {
+    if amp == 0.0 || !is_finite(amp) || !is_finite(formant_hz) { return }
+    let (lo, hi, s_note) = note_window(m, start, dur)
+    if lo >= hi { return }
+    let rate_f = m.rate.to_f64()
+    if rate_f <= 0.0 { return }
+    let dt = 1.0 / rate_f
+    let (ea, er) = env_times(dur, dur * 0.3, dur * 0.3)
+    let (gl, gr) = pan_gains(pan)
+    let fc0 = clampf(formant_hz, 60.0, rate_f * 0.24)
+    let psalt = ((clampf(pan, -1.0, 1.0) + 2.0) * 977.0).round().to_u64()
+    let seed = seed_from(start, psalt ^ 0x51ED270B)
+    let pre = lo.to_i64()
+    let st0 = loop (j: i64 = 0, s: u64 = seed) {
+        if j >= pre { break s }
+        continue(j + 1, xorshift(s))
+    }
+    let sl = m.l.items.slice_mut(0, m.l.len())
+    let sr = m.r.items.slice_mut(0, m.r.len())
+    let q = 0.55
+    loop (i: u64 = lo, st: u64 = st0, low: f64 = 0.0, band: f64 = 0.0) {
+        if i >= hi { break }
+        let t = (i.to_f64() - s_note) * dt
+        let ns = xorshift(st)
+        let r = ((ns >> 11).to_f64() / TWO53) * 2.0 - 1.0
+        let drift = 1.0 + 0.22 * std.f64.sin(TAU * 0.31 * t + 1.3) + 0.07 * std.f64.sin(TAU * 0.83 * t + 0.4)
+        let fc = clampf(fc0 * drift, 50.0, rate_f * 0.24)
+        let f = 2.0 * std.f64.sin(std.f64.PI * fc * dt)
+        let high = r - low - q * band
+        let nb = band + f * high
+        let nl = low + f * nb
+        let wob = 0.62 + 0.38 * std.f64.sin(TAU * 1.1 * t + 0.7) * std.f64.sin(TAU * 0.19 * t + 0.2)
+        let e = env_at(t, dur, ea, er) * amp * wob
+        // 3.5x make-up: the state-variable band-pass of white noise is quiet
+        let v = soft_sat(nb * 3.5, 0.8) * e
+        sl[i] += v * gl
+        sr[i] += v * gr
+        continue(i + 1, ns, nl, nb)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// public: WAV input + stem mixing
+// ----------------------------------------------------------------------------
+
+pub struct WavData {
+    pub rate: u64
+    pub len: u64
+    pub l: Vec<f64>
+    pub r: Vec<f64>
+}
+
+priv fn wav_empty() -> WavData {
+    WavData { rate: 0, len: 0, l: Vec.new<f64>(), r: Vec.new<f64>() }
+}
+
+priv fn rd16(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() + d[at + 1].to_u64() * 256
+}
+
+priv fn rd32(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() + d[at + 1].to_u64() * 256 + d[at + 2].to_u64() * 65536 + d[at + 3].to_u64() * 16777216
+}
+
+priv fn tag_at(d: [u8], at: u64, a: u8, b: u8, c: u8, e: u8) -> bool {
+    d[at] == a && d[at + 1] == b && d[at + 2] == c && d[at + 3] == e
+}
+
+// Parse a RIFF/WAVE PCM16 buffer (mono or stereo, any rate) into float frames.
+// Anything malformed or unsupported answers an empty WavData (never traps).
+priv fn parse_wav(d: [u8]) -> WavData {
+    let total = d.len()
+    if total < 12 { return wav_empty() }
+    if !tag_at(d, 0, 'R', 'I', 'F', 'F') || !tag_at(d, 8, 'W', 'A', 'V', 'E') { return wav_empty() }
+    let pos: u64 = 12
+    let fmt_ok = false
+    let data_ok = false
+    let channels: u64 = 0
+    let bits: u64 = 0
+    let rate: u64 = 0
+    let data_off: u64 = 0
+    let data_len: u64 = 0
+    while pos + 8 <= total {
+        let sz = rd32(d, pos + 4)
+        let body = pos + 8
+        let avail = total - body
+        let take = if sz > avail { avail } else { sz }
+        if tag_at(d, pos, 'f', 'm', 't', ' ') {
+            if take >= 16 {
+                let afmt = rd16(d, body)
+                channels = rd16(d, body + 2)
+                rate = rd32(d, body + 4)
+                bits = rd16(d, body + 14)
+                if afmt == 1 { fmt_ok = true }
+            }
+        } else if tag_at(d, pos, 'd', 'a', 't', 'a') && !data_ok {
+            data_off = body
+            data_len = take
+            data_ok = true
+        }
+        let pad = sz + (sz % 2)
+        let next = body + pad
+        pos = if next <= pos { body } else { next }
+    }
+    if !fmt_ok || !data_ok || rate == 0 || rate > 2000000 || (channels != 1 && channels != 2) || bits != 16 { return wav_empty() }
+    let fbytes = channels * 2
+    let nf = data_len / fbytes
+    if nf == 0 { return wav_empty() }
+    let outl = Vec.with_capacity<f64>(nf)
+    let outr = Vec.with_capacity<f64>(nf)
+    let inv = 1.0 / 32768.0
+    for i in 0..nf {
+        let at = data_off + i * fbytes
+        let lo = rd16(d, at).to_i64()
+        let lv = (if lo >= 32768 { lo - 65536 } else { lo }).to_f64() * inv
+        let rv = if channels == 2 {
+            let ro = rd16(d, at + 2).to_i64()
+            (if ro >= 32768 { ro - 65536 } else { ro }).to_f64() * inv
+        } else { lv }
+        outl.push(lv)
+        outr.push(rv)
+    }
+    WavData { rate: rate, len: nf, l: outl, r: outr }
+}
+
+pub fn read_wav(path: str) -> WavData needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let d: [u8] = raw.view_of()
+    parse_wav(d)
+}
+
+// Mix a decoded WAV into the mix at `start` seconds, linearly resampling from
+// wav.rate to m.rate, scaled by gain and balanced by pan. Clipped to bounds.
+pub fn add_wav(mut m: Mix, wav: WavData, start: f64, gain: f64, pan: f64) {
+    if gain == 0.0 || !is_finite(gain) || !is_finite(start) { return }
+    let n = frames(m)
+    if n == 0 || m.rate == 0 { return }
+    if wav.rate == 0 { return }
+    let wlen_src = wav.len
+    let wlen: u64 = wlen_src
+    if wav.l.len() < wlen { wlen = wav.l.len() }
+    if wav.r.len() < wlen { wlen = wav.r.len() }
+    if wlen == 0 { return }
+    let rate_f = m.rate.to_f64()
+    let ratio = wav.rate.to_f64() / rate_f
+    let s0 = start * rate_f
+    if !is_finite(s0) || ratio <= 0.0 || !is_finite(ratio) { return }
+    let span = wlen.to_f64() / ratio
+    let endf = s0 + span
+    if !is_finite(endf) || endf <= 0.0 || s0 >= n.to_f64() { return }
+    let (gl, gr) = pan_gains(pan)
+    let glf = gain * gl
+    let grf = gain * gr
+    let lo_f = if s0 < 0.0 { 0.0 } else { s0 }
+    let lo_c = lo_f.ceil()
+    let lo: u64 = if lo_c <= 0.0 { 0 } else if lo_c >= n.to_f64() { n } else { lo_c.to_u64() }
+    let hi_c = endf.ceil()
+    let hi: u64 = if hi_c <= 0.0 { 0 } else if hi_c >= n.to_f64() { n } else { hi_c.to_u64() }
+    if lo >= hi { return }
+    let wlimit = wlen.to_f64()
+    for i in lo..hi {
+        let t = (i.to_f64() - s0) * ratio
+        if t >= 0.0 && t < wlimit {
+            let kf = std.f64.floor(t)
+            let frac = t - kf
+            let k0: u64 = if kf <= 0.0 { 0 } else if kf >= wlimit { wlen - 1 } else { kf.to_u64() }
+            let k1: u64 = if k0 + 1 < wlen { k0 + 1 } else { k0 }
+            let a = wav.l[k0] + (wav.l[k1] - wav.l[k0]) * frac
+            let b = wav.r[k0] + (wav.r[k1] - wav.r[k0]) * frac
+            m.l[i] += a * glf
+            m.r[i] += b * grf
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// public: mastering helpers
+// ----------------------------------------------------------------------------
+
+// Cosine fade-in over [0, fade_in] and cosine fade-out from fade_out_start to
+// fade_out_end (silence after fade_out_end).
+pub fn apply_fade(mut m: Mix, fade_in: f64, fade_out_start: f64, fade_out_end: f64) {
+    let n = frames(m)
+    if n == 0 || m.rate == 0 { return }
+    let rate_f = m.rate.to_f64()
+    let fi = if is_finite(fade_in) && fade_in > 0.0 { fade_in } else { 0.0 }
+    let has_out = is_finite(fade_out_start) && is_finite(fade_out_end) && fade_out_end > fade_out_start
+    for i in 0..n {
+        let t = i.to_f64() / rate_f
+        let g_in = if fi > 0.0 && t < fi { clamp01(0.5 - 0.5 * std.f64.cos(std.f64.PI * t / fi)) } else { 1.0 }
+        let g_out = if has_out && t > fade_out_start {
+            let u = (t - fade_out_start) / (fade_out_end - fade_out_start)
+            if u >= 1.0 { 0.0 } else { clamp01(0.5 + 0.5 * std.f64.cos(std.f64.PI * u)) }
+        } else { 1.0 }
+        let g = g_in * g_out
+        m.l[i] *= g
+        m.r[i] *= g
+    }
+}
+
+// Scale the whole mix so peak(m) == target (target clamped to 0..1).
+// Silent mix or non-positive / non-finite target -> no-op.
+pub fn normalize(mut m: Mix, target: f64) {
+    if !is_finite(target) || target <= 0.0 { return }
+    let tg = if target > 1.0 { 1.0 } else { target }
+    let pk = peak(m)
+    if pk <= 1.0e-12 || !is_finite(pk) { return }
+    set_gain(mut m, tg / pk)
+}
+
+// Smooth-knee soft clipper: identity below `threshold` (0.05..0.999), then an
+// exponential knee approaching +/-1. NaN samples become 0, inf clamps to +/-1.
+pub fn soft_clip(mut m: Mix, threshold: f64) {
+    if !is_finite(threshold) { return }
+    let k = clampf(threshold, 0.05, 0.999)
+    let n = frames(m)
+    for i in 0..n {
+        m.l[i] = soft_sat(m.l[i], k)
+        m.r[i] = soft_sat(m.r[i], k)
+    }
+}

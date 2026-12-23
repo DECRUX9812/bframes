@@ -1,0 +1,840 @@
+namespace bframes.motion_tests
+
+// Tests for bframes.easing and bframes.anim. Everything here goes through the
+// public API, fully qualified, the way other modules call it.
+
+const EPSQ: f64 = 1e-9
+const EPSB: f64 = 1e-6
+
+fn assert_finite(x: f64) {
+    assert std.f64.is_finite(x)
+}
+
+fn assert_near(x: f64, y: f64) {
+    assert std.f64.abs(x - y) <= EPSQ
+}
+
+fn assert_near_bz(x: f64, y: f64) {
+    assert std.f64.abs(x - y) <= EPSB
+}
+
+fn assert_color(c: bframes.color.Color, r: f64, g: f64, b: f64, a: f64) {
+    assert std.f64.abs(c.r - r) <= EPSQ
+    assert std.f64.abs(c.g - g) <= EPSQ
+    assert std.f64.abs(c.b - b) <= EPSQ
+    assert std.f64.abs(c.a - a) <= EPSQ
+}
+
+fn all_easings() -> Vec<bframes.easing.Easing> {
+    let v: Vec<bframes.easing.Easing> = [
+        bframes.easing.Easing.Linear,
+        bframes.easing.Easing.EaseIn,
+        bframes.easing.Easing.EaseOut,
+        bframes.easing.Easing.EaseInOut,
+        bframes.easing.Easing.Smooth,
+        bframes.easing.Easing.Hold,
+        bframes.easing.Easing.EaseInQuad,
+        bframes.easing.Easing.EaseOutQuad,
+        bframes.easing.Easing.EaseInOutQuad,
+        bframes.easing.Easing.EaseInCubic,
+        bframes.easing.Easing.EaseOutCubic,
+        bframes.easing.Easing.EaseInOutCubic,
+        bframes.easing.Easing.EaseInQuart,
+        bframes.easing.Easing.EaseOutQuart,
+        bframes.easing.Easing.EaseInOutQuart,
+        bframes.easing.Easing.EaseInExpo,
+        bframes.easing.Easing.EaseOutExpo,
+        bframes.easing.Easing.EaseInOutExpo,
+        bframes.easing.Easing.EaseInBack,
+        bframes.easing.Easing.EaseOutBack,
+        bframes.easing.Easing.EaseInOutBack,
+        bframes.easing.Easing.EaseOutElastic,
+        bframes.easing.Easing.EaseOutBounce,
+    ]
+    v
+}
+
+fn k(at: f64, v: f64, e: bframes.easing.Easing) -> bframes.anim.Key {
+    bframes.anim.key(at, v, e)
+}
+
+fn ck(at: f64, c: bframes.color.Color, e: bframes.easing.Easing) -> bframes.anim.ColorKey {
+    bframes.anim.color_key(at, c, e)
+}
+
+// --- easing -----------------------------------------------------------------
+
+test "easing endpoint identities" {
+    let es = all_easings()
+    assert es.len() == 23
+    for i in 0..es.len() {
+        let e = es[i]
+        assert bframes.easing.ease(e, 0.0) == 0.0
+        assert bframes.easing.ease(e, 1.0) == 1.0
+        assert bframes.easing.ease(e, -0.25) == 0.0
+        assert bframes.easing.ease(e, 1.25) == 1.0
+        assert bframes.easing.ease(e, -1e30) == 0.0
+        assert bframes.easing.ease(e, 1e30) == 1.0
+        assert bframes.easing.ease(e, -0.0) == 0.0
+        assert_finite(bframes.easing.ease(e, 0.5))
+        assert_finite(bframes.easing.ease(e, 0.0001))
+        assert_finite(bframes.easing.ease(e, 0.9999))
+        assert_finite(bframes.easing.ease(e, std.f64.NAN))
+        assert bframes.easing.ease(e, std.f64.NAN) == 0.0
+    }
+}
+
+test "easing linear smooth hold" {
+    assert bframes.easing.ease(bframes.easing.Easing.Linear, 0.3) == 0.3
+    assert bframes.easing.ease(bframes.easing.Easing.Linear, 0.75) == 0.75
+    assert_near(bframes.easing.ease(bframes.easing.Easing.Smooth, 0.25), 0.15625)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.Smooth, 0.5), 0.5)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.Smooth, 0.75), 0.84375)
+    assert bframes.easing.ease(bframes.easing.Easing.Hold, 0.5) == 0.0
+    assert bframes.easing.ease(bframes.easing.Easing.Hold, 0.0001) == 0.0
+    assert bframes.easing.ease(bframes.easing.Easing.Hold, 0.999999) == 0.0
+    assert bframes.easing.ease(bframes.easing.Easing.Hold, 1.0) == 1.0
+}
+
+test "easing polynomial midpoints" {
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInQuad, 0.5), 0.25)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutQuad, 0.5), 0.75)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInOutQuad, 0.5), 0.5)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInCubic, 0.5), 0.125)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutCubic, 0.5), 0.875)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInOutCubic, 0.5), 0.5)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInQuart, 0.5), 0.0625)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutQuart, 0.5), 0.9375)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInOutQuart, 0.5), 0.5)
+    // quarter points
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInQuad, 0.25), 0.0625)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutQuad, 0.25), 0.4375)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInOutQuad, 0.25), 0.125)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutCubic, 0.25), 0.578125)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInOutCubic, 0.25), 0.0625)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutQuart, 0.25), 0.68359375)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInOutQuart, 0.25), 0.03125)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInOutQuad, 0.75), 0.875)
+}
+
+test "easing trig and expo" {
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseIn, 0.5), 0.2928932188134524)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOut, 0.5), 0.7071067811865475)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInOut, 0.5), 0.5)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInOut, 0.25), 0.1464466094067262)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInExpo, 0.5), 0.03125)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutExpo, 0.5), 0.96875)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInOutExpo, 0.5), 0.5)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInExpo, 0.25), 0.005524271728019903)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutExpo, 0.25), 0.8232233047033631)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInOutExpo, 0.25), 0.015625)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInOutExpo, 0.75), 0.984375)
+}
+
+test "easing back elastic bounce" {
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInBack, 0.5), -0.0876975)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutBack, 0.5), 1.0876975)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInOutBack, 0.5), 0.5)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInOutBack, 0.25), -0.09968184375)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseInOutBack, 0.75), 1.09968184375)
+    assert bframes.easing.ease(bframes.easing.Easing.EaseOutBack, 0.8) > 1.0
+    assert bframes.easing.ease(bframes.easing.Easing.EaseInBack, 0.2) < 0.0
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutElastic, 0.5), 1.015625)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutElastic, 0.25), 0.9116116523516816)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutElastic, 0.75), 1.00552427172802)
+    assert bframes.easing.ease(bframes.easing.Easing.EaseOutElastic, 0.5) > 1.0
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutBounce, 0.5), 0.765625)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutBounce, 0.2), 0.3025)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutBounce, 0.1), 0.075625)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutBounce, 0.9), 0.988125)
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutBounce, 0.95), 0.98453125)
+    assert bframes.easing.ease(bframes.easing.Easing.EaseOutBounce, 1.0) == 1.0
+    // bounce touches 1 at every segment boundary
+    assert_near(bframes.easing.ease(bframes.easing.Easing.EaseOutBounce, 1.0 / 2.75), 1.0)
+}
+
+test "easing sampled range sanity" {
+    let es = all_easings()
+    for i in 0..es.len() {
+        let e = es[i]
+        for j in 0..=100 {
+            let t = j.to_f64() / 100.0
+            let v = bframes.easing.ease(e, t)
+            assert_finite(v)
+            // generous bounds: no easing variant explodes
+            assert v > -0.5 && v < 1.5
+        }
+    }
+    // curves that never overshoot stay in 0..1
+    let gentle: Vec<bframes.easing.Easing> = [
+        bframes.easing.Easing.Linear,
+        bframes.easing.Easing.EaseIn,
+        bframes.easing.Easing.EaseOut,
+        bframes.easing.Easing.EaseInOut,
+        bframes.easing.Easing.Smooth,
+        bframes.easing.Easing.Hold,
+        bframes.easing.Easing.EaseInQuad,
+        bframes.easing.Easing.EaseOutQuad,
+        bframes.easing.Easing.EaseInOutQuad,
+        bframes.easing.Easing.EaseInCubic,
+        bframes.easing.Easing.EaseOutCubic,
+        bframes.easing.Easing.EaseInOutCubic,
+        bframes.easing.Easing.EaseInQuart,
+        bframes.easing.Easing.EaseOutQuart,
+        bframes.easing.Easing.EaseInOutQuart,
+        bframes.easing.Easing.EaseInExpo,
+        bframes.easing.Easing.EaseOutExpo,
+        bframes.easing.Easing.EaseInOutExpo,
+        bframes.easing.Easing.EaseOutBounce,
+    ]
+    for i in 0..gentle.len() {
+        let e = gentle[i]
+        for j in 0..=100 {
+            let v = bframes.easing.ease(e, j.to_f64() / 100.0)
+            assert v >= -1e-12 && v <= 1.0 + 1e-12
+        }
+    }
+    // monotonic non-decreasing for the monotone variants
+    let mono: Vec<bframes.easing.Easing> = [
+        bframes.easing.Easing.Linear,
+        bframes.easing.Easing.EaseIn,
+        bframes.easing.Easing.EaseOut,
+        bframes.easing.Easing.EaseInOut,
+        bframes.easing.Easing.Smooth,
+        bframes.easing.Easing.EaseInQuad,
+        bframes.easing.Easing.EaseOutQuad,
+        bframes.easing.Easing.EaseInOutQuad,
+        bframes.easing.Easing.EaseInCubic,
+        bframes.easing.Easing.EaseOutCubic,
+        bframes.easing.Easing.EaseInOutCubic,
+        bframes.easing.Easing.EaseInQuart,
+        bframes.easing.Easing.EaseOutQuart,
+        bframes.easing.Easing.EaseInOutQuart,
+        bframes.easing.Easing.EaseInExpo,
+        bframes.easing.Easing.EaseOutExpo,
+        bframes.easing.Easing.EaseInOutExpo,
+    ]
+    for i in 0..mono.len() {
+        let e = mono[i]
+        let prev: f64 = 0.0
+        for j in 1..=100 {
+            let v = bframes.easing.ease(e, j.to_f64() / 100.0)
+            assert v >= prev - 1e-12
+            prev = v
+        }
+    }
+}
+
+test "easing clamp01 helper" {
+    assert bframes.easing.clamp01(-1.0) == 0.0
+    assert bframes.easing.clamp01(2.0) == 1.0
+    assert bframes.easing.clamp01(0.25) == 0.25
+    assert bframes.easing.clamp01(0.0) == 0.0
+    assert bframes.easing.clamp01(1.0) == 1.0
+    assert bframes.easing.clamp01(std.f64.NAN) == 0.0
+}
+
+test "easing name roundtrip" {
+    let es = all_easings()
+    for i in 0..es.len() {
+        let e = es[i]
+        let name = bframes.easing.easing_name(e)
+        assert name.len() > 0
+        let back = bframes.easing.easing_from_name(name)
+        match back {
+            .Some(be) => assert be == e,
+            .None => assert false,
+        }
+    }
+    match bframes.easing.easing_from_name("  linear  ") {
+        .Some(le) => assert le == bframes.easing.Easing.Linear,
+        .None => assert false,
+    }
+    assert bframes.easing.easing_from_name("nope").is_none()
+    assert bframes.easing.easing_from_name("").is_none()
+}
+
+// --- cubic bezier -----------------------------------------------------------
+
+test "cubic bezier endpoints and linear identity" {
+    assert bframes.easing.cubic_bezier(0.0, 0.25, 0.1, 0.25, 1.0) == 0.0
+    assert bframes.easing.cubic_bezier(1.0, 0.25, 0.1, 0.25, 1.0) == 1.0
+    assert bframes.easing.cubic_bezier(-3.0, 0.25, 0.1, 0.25, 1.0) == 0.0
+    assert bframes.easing.cubic_bezier(4.0, 0.25, 0.1, 0.25, 1.0) == 1.0
+    assert bframes.easing.cubic_bezier(std.f64.NAN, 0.25, 0.1, 0.25, 1.0) == 0.0
+    // linear control points -> identity map
+    for i in 1..10 {
+        let t = i.to_f64() / 10.0
+        assert_near_bz(bframes.easing.cubic_bezier(t, 0.0, 0.0, 1.0, 1.0), t)
+        // control points on the diagonal: y(s) == x(s), so the inverse is the identity
+        assert_near_bz(bframes.easing.cubic_bezier(t, 0.3, 0.3, 0.8, 0.8), t)
+        assert_near_bz(bframes.easing.cubic_bezier(t, 0.25, 0.25, 0.25, 0.25), t)
+    }
+    // NaN control points fall back to linear
+    assert_near_bz(bframes.easing.cubic_bezier(0.5, std.f64.NAN, 0.1, 0.25, 1.0), 0.5)
+    assert_near_bz(bframes.easing.cubic_bezier(0.25, 0.25, std.f64.NAN, 0.25, 1.0), 0.25)
+    assert_near_bz(bframes.easing.cubic_bezier(0.25, 0.25, 0.1, std.f64.NAN, 1.0), 0.25)
+    assert_near_bz(bframes.easing.cubic_bezier(0.25, 0.25, 0.1, 0.25, std.f64.NAN), 0.25)
+}
+
+test "cubic bezier css ease reference" {
+    // CSS "ease" = cubic-bezier(0.25, 0.1, 0.25, 1.0). Values from an
+    // independent bisection reference (work/oracle.py). Note it is NOT
+    // symmetric: at x = 0.5 the curve is already at ~0.8024.
+    assert_near_bz(bframes.easing.cubic_bezier(0.1, 0.25, 0.1, 0.25, 1.0), 0.09479630571604324)
+    assert_near_bz(bframes.easing.cubic_bezier(0.25, 0.25, 0.1, 0.25, 1.0), 0.40851059135539586)
+    assert_near_bz(bframes.easing.cubic_bezier(0.5, 0.25, 0.1, 0.25, 1.0), 0.8024033875848569)
+    assert_near_bz(bframes.easing.cubic_bezier(0.75, 0.25, 0.1, 0.25, 1.0), 0.9604589783489741)
+    assert_near_bz(bframes.easing.cubic_bezier(0.9, 0.25, 0.1, 0.25, 1.0), 0.9943164774845563)
+    // CSS "ease-in"
+    assert_near_bz(bframes.easing.cubic_bezier(0.5, 0.42, 0.0, 1.0, 1.0), 0.31535681257253945)
+    // CSS "ease-out"
+    assert_near_bz(bframes.easing.cubic_bezier(0.5, 0.0, 0.0, 0.58, 1.0), 0.6846431874274606)
+    // CSS "ease-in-out" is symmetric around (0.5, 0.5)
+    assert_near_bz(bframes.easing.cubic_bezier(0.5, 0.42, 0.0, 0.58, 1.0), 0.5)
+    assert_near_bz(bframes.easing.cubic_bezier(0.25, 0.42, 0.0, 0.58, 1.0), 0.12916193104731982)
+    assert_near_bz(bframes.easing.cubic_bezier(0.75, 0.42, 0.0, 0.58, 1.0), 0.8708380689526802)
+    assert_near_bz(bframes.easing.cubic_bezier(0.1, 0.42, 0.0, 0.58, 1.0), 0.019722453548311196)
+    assert_near_bz(bframes.easing.cubic_bezier(0.9, 0.42, 0.0, 0.58, 1.0), 0.9802775464516889)
+}
+
+test "cubic bezier overshoot and out of range x" {
+    // back-out style curve overshoots above 1 at the midpoint
+    assert_near_bz(bframes.easing.cubic_bezier(0.5, 0.34, 1.56, 0.64, 1.0), 1.087400670218698)
+    assert_near_bz(bframes.easing.cubic_bezier(0.25, 0.34, 1.56, 0.64, 1.0), 0.8162891986924719)
+    assert_near_bz(bframes.easing.cubic_bezier(0.75, 0.34, 1.56, 0.64, 1.0), 1.0596468599640332)
+    assert bframes.easing.cubic_bezier(0.5, 0.34, 1.56, 0.64, 1.0) > 1.0
+    // negative y control point dips below 0
+    assert bframes.easing.cubic_bezier(0.2, 0.3, -0.6, 0.7, 1.0) < 0.0
+    // x1/x2 outside 0..1 are clamped gracefully (equal to the clamped curve), never NaN
+    let a = bframes.easing.cubic_bezier(0.5, -0.5, 0.1, 1.5, 0.9)
+    let b = bframes.easing.cubic_bezier(0.5, 0.0, 0.1, 1.0, 0.9)
+    assert_finite(a)
+    assert_near_bz(a, b)
+    for i in 0..=20 {
+        let t = i.to_f64() / 20.0
+        let v1 = bframes.easing.cubic_bezier(t, -2.0, 0.0, 3.0, 1.0)
+        let v2 = bframes.easing.cubic_bezier(t, 1.5, 1.0, -1.5, 0.0)
+        assert_finite(v1)
+        assert_finite(v2)
+        assert v1 >= -1e-9 && v1 <= 1.0 + 1e-9
+        assert v2 >= -1e-9 && v2 <= 1.0 + 1e-9
+    }
+}
+
+test "cubic bezier monotonic x solve" {
+    // with y control points in 0..1 the curve is monotone: sampled output never decreases
+    let curves: Vec<(f64, f64, f64, f64)> = [
+        (0.25, 0.25, 0.75, 0.75),
+        (0.1, 0.7, 0.2, 1.0),
+        (0.42, 0.0, 0.58, 1.0),
+        (0.7, 0.0, 0.3, 1.0),
+        (0.0, 0.0, 0.0, 1.0),
+        (1.0, 0.0, 1.0, 1.0),
+    ]
+    for c in 0..curves.len() {
+        let cr = curves[c]
+        let x1 = cr.0
+        let y1 = cr.1
+        let x2 = cr.2
+        let y2 = cr.3
+        let prev: f64 = 0.0
+        for j in 1..=100 {
+            let v = bframes.easing.cubic_bezier(j.to_f64() / 100.0, x1, y1, x2, y2)
+            assert_finite(v)
+            assert v >= prev - 1e-12
+            assert v >= -1e-9 && v <= 1.0 + 1e-9
+            prev = v
+        }
+    }
+    // reference values for one custom curve
+    assert_near_bz(bframes.easing.cubic_bezier(0.1, 0.1, 0.7, 0.2, 1.0), 0.4980890681746757)
+    assert_near_bz(bframes.easing.cubic_bezier(0.25, 0.1, 0.7, 0.2, 1.0), 0.776763955415094)
+    assert_near_bz(bframes.easing.cubic_bezier(0.5, 0.1, 0.7, 0.2, 1.0), 0.93547441388767)
+    assert_near_bz(bframes.easing.cubic_bezier(0.75, 0.1, 0.7, 0.2, 1.0), 0.9878684707494653)
+    assert_near_bz(bframes.easing.cubic_bezier(0.9, 0.1, 0.7, 0.2, 1.0), 0.998305877968238)
+}
+
+// --- frame ------------------------------------------------------------------
+
+test "frame seconds and norm" {
+    let f0 = bframes.anim.Frame { index: 0, fps: 30, total: 90 }
+    let f30 = bframes.anim.Frame { index: 30, fps: 30, total: 90 }
+    let f89 = bframes.anim.Frame { index: 89, fps: 30, total: 90 }
+    assert f0.seconds() == 0.0
+    assert_near(f30.seconds(), 1.0)
+    assert_near(f89.seconds(), 89.0 / 30.0)
+    assert f0.norm() == 0.0
+    assert_near(f89.norm(), 1.0)
+    assert_near(f30.norm(), 30.0 / 89.0)
+    // single-frame and empty sequences never divide by zero
+    let f1 = bframes.anim.Frame { index: 0, fps: 30, total: 1 }
+    let fz = bframes.anim.Frame { index: 0, fps: 30, total: 0 }
+    let fmid = bframes.anim.Frame { index: 5, fps: 30, total: 1 }
+    assert f1.norm() == 0.0
+    assert fz.norm() == 0.0
+    assert fmid.norm() == 0.0
+    assert_finite(fmid.norm())
+    let fzero = bframes.anim.Frame { index: 10, fps: 0, total: 90 }
+    assert fzero.seconds() == 0.0
+    assert_finite(fzero.seconds())
+    // is_last
+    assert f89.is_last()
+    assert !f0.is_last()
+    assert f1.is_last()
+    assert !fz.is_last()
+}
+
+// --- Track ------------------------------------------------------------------
+
+test "track empty and single key" {
+    let empty = bframes.anim.track(Vec.new<bframes.anim.Key>())
+    assert empty.keys.len() == 0
+    assert bframes.anim.Track.value(empty, 0.0) == 0.0
+    assert bframes.anim.Track.value(empty, 5.0) == 0.0
+    assert bframes.anim.Track.value(empty, std.f64.NAN) == 0.0
+    assert !bframes.anim.Track.active(empty, 0.0)
+    assert bframes.anim.Track.start(empty) == 0.0
+    assert bframes.anim.Track.end(empty) == 0.0
+    assert bframes.anim.Track.duration(empty) == 0.0
+
+    let one = bframes.anim.track([k(2.0, 7.0, bframes.easing.Easing.Linear)])
+    assert one.keys.len() == 1
+    assert bframes.anim.Track.value(one, -5.0) == 7.0
+    assert bframes.anim.Track.value(one, 1.999) == 7.0
+    assert bframes.anim.Track.value(one, 2.0) == 7.0
+    assert bframes.anim.Track.value(one, 2.001) == 7.0
+    assert bframes.anim.Track.value(one, 100.0) == 7.0
+    assert bframes.anim.Track.active(one, 2.0)
+    assert !bframes.anim.Track.active(one, 1.999)
+    assert !bframes.anim.Track.active(one, 2.001)
+    assert bframes.anim.Track.start(one) == 2.0
+    assert bframes.anim.Track.end(one) == 2.0
+    assert bframes.anim.Track.duration(one) == 0.0
+}
+
+test "track two keys linear" {
+    let L = bframes.easing.Easing.Linear
+    let tr = bframes.anim.track([k(0.0, 0.0, L), k(1.0, 10.0, L)])
+    assert tr.keys.len() == 2
+    assert bframes.anim.Track.value(tr, -1.0) == 0.0
+    assert bframes.anim.Track.value(tr, 0.0) == 0.0
+    assert_near(bframes.anim.Track.value(tr, 0.5), 5.0)
+    assert_near(bframes.anim.Track.value(tr, 0.25), 2.5)
+    assert bframes.anim.Track.value(tr, 1.0) == 10.0
+    assert bframes.anim.Track.value(tr, 2.0) == 10.0
+    assert bframes.anim.Track.value(tr, std.f64.NAN) == 0.0
+    assert !bframes.anim.Track.active(tr, -0.01)
+    assert bframes.anim.Track.active(tr, 0.0)
+    assert bframes.anim.Track.active(tr, 0.5)
+    assert bframes.anim.Track.active(tr, 1.0)
+    assert !bframes.anim.Track.active(tr, 1.01)
+    assert !bframes.anim.Track.active(tr, std.f64.NAN)
+    assert bframes.anim.Track.start(tr) == 0.0
+    assert bframes.anim.Track.end(tr) == 1.0
+    assert bframes.anim.Track.duration(tr) == 1.0
+    // non-zero start time
+    let tr2 = bframes.anim.track([k(2.0, 10.0, L), k(4.0, 20.0, L)])
+    assert bframes.anim.Track.value(tr2, 1.0) == 10.0
+    assert_near(bframes.anim.Track.value(tr2, 2.5), 12.5)
+    assert_near(bframes.anim.Track.value(tr2, 3.0), 15.0)
+    assert bframes.anim.Track.value(tr2, 4.0) == 20.0
+    assert !bframes.anim.Track.active(tr2, 1.99)
+    assert bframes.anim.Track.active(tr2, 2.0)
+    assert bframes.anim.Track.active(tr2, 4.0)
+    assert !bframes.anim.Track.active(tr2, 4.01)
+}
+
+test "track easing arrives at the current key" {
+    let L = bframes.easing.Easing.Linear
+    // arriving at key 1 with EaseInQuad -> 25% of the way at u = 0.5
+    let a = bframes.anim.track([k(0.0, 0.0, L), k(1.0, 100.0, bframes.easing.Easing.EaseInQuad)])
+    assert_near(bframes.anim.Track.value(a, 0.5), 25.0)
+    // arriving at key 1 with EaseOutQuad -> 75% of the way at u = 0.5
+    let b = bframes.anim.track([k(0.0, 0.0, L), k(1.0, 100.0, bframes.easing.Easing.EaseOutQuad)])
+    assert_near(bframes.anim.Track.value(b, 0.5), 75.0)
+    // three keys: each interval uses the ease of the key it arrives at
+    let c = bframes.anim.track([
+        k(0.0, 0.0, L),
+        k(2.0, 10.0, bframes.easing.Easing.EaseOutQuad),
+        k(4.0, 20.0, bframes.easing.Easing.EaseInQuad),
+    ])
+    assert bframes.anim.Track.value(c, 0.0) == 0.0
+    assert_near(bframes.anim.Track.value(c, 1.0), 7.5)
+    assert bframes.anim.Track.value(c, 2.0) == 10.0
+    assert_near(bframes.anim.Track.value(c, 3.0), 12.5)
+    assert bframes.anim.Track.value(c, 4.0) == 20.0
+    assert bframes.anim.Track.value(c, 9.0) == 20.0
+    assert bframes.anim.Track.value(c, -1.0) == 0.0
+    assert bframes.anim.Track.duration(c) == 4.0
+    // Hold ease holds the previous value until the key is reached
+    let h = bframes.anim.track([k(0.0, 2.0, L), k(1.0, 8.0, bframes.easing.Easing.Hold)])
+    assert bframes.anim.Track.value(h, 0.5) == 2.0
+    assert bframes.anim.Track.value(h, 0.999) == 2.0
+    assert bframes.anim.Track.value(h, 1.0) == 8.0
+    // overshoot easing can exceed the segment's value range
+    let o = bframes.anim.track([k(0.0, 0.0, L), k(1.0, 100.0, bframes.easing.Easing.EaseOutBack)])
+    assert bframes.anim.Track.value(o, 0.5) > 100.0
+    // negative direction
+    let d = bframes.anim.track([k(0.0, 10.0, L), k(1.0, -10.0, L)])
+    assert bframes.anim.Track.value(d, 0.5) == 0.0
+    // NaN value propagates as NaN, no trap
+    let nn = bframes.anim.track([k(0.0, std.f64.NAN, L), k(1.0, 1.0, L)])
+    assert std.f64.is_nan(bframes.anim.Track.value(nn, 0.5))
+}
+
+test "track unsorted input sorts by time" {
+    let L = bframes.easing.Easing.Linear
+    let tr = bframes.anim.track([k(2.0, 20.0, L), k(0.0, 0.0, L), k(1.0, 10.0, L)])
+    assert tr.keys.len() == 3
+    assert tr.keys[0].at == 0.0
+    assert tr.keys[1].at == 1.0
+    assert tr.keys[2].at == 2.0
+    assert tr.keys[0].value == 0.0
+    assert tr.keys[1].value == 10.0
+    assert tr.keys[2].value == 20.0
+    assert_near(bframes.anim.Track.value(tr, 0.5), 5.0)
+    assert_near(bframes.anim.Track.value(tr, 1.5), 15.0)
+    assert bframes.anim.Track.active(tr, 0.0)
+    assert bframes.anim.Track.active(tr, 2.0)
+    // fully scrambled
+    let s = bframes.anim.track([
+        k(5.0, 50.0, L),
+        k(1.0, 10.0, L),
+        k(3.0, 30.0, L),
+        k(0.0, 0.0, L),
+        k(4.0, 40.0, L),
+        k(2.0, 20.0, L),
+    ])
+    assert s.keys.len() == 6
+    for i in 0..6 {
+        assert s.keys[i].at == i.to_f64()
+        assert s.keys[i].value == i.to_f64() * 10.0
+    }
+    assert_near(bframes.anim.Track.value(s, 3.5), 35.0)
+    // negative times sort too
+    let neg = bframes.anim.track([k(0.0, 0.0, L), k(-2.0, -20.0, L), k(-1.0, -10.0, L)])
+    assert neg.keys[0].at == -2.0
+    assert neg.keys[2].at == 0.0
+    assert_near(bframes.anim.Track.value(neg, -1.5), -15.0)
+}
+
+test "track duplicate times later key wins" {
+    let L = bframes.easing.Easing.Linear
+    let tr = bframes.anim.track([k(0.0, 0.0, L), k(1.0, 5.0, L), k(1.0, 9.0, L), k(2.0, 20.0, L)])
+    assert tr.keys.len() == 3
+    assert tr.keys[0].at == 0.0
+    assert tr.keys[1].at == 1.0
+    assert tr.keys[2].at == 2.0
+    assert tr.keys[1].value == 9.0
+    assert bframes.anim.Track.value(tr, 1.0) == 9.0
+    assert_near(bframes.anim.Track.value(tr, 0.5), 4.5)
+    assert_near(bframes.anim.Track.value(tr, 1.5), 14.5)
+    // later-provided wins even when the input order is scrambled
+    let rev = bframes.anim.track([k(1.0, 9.0, L), k(0.0, 0.0, L), k(1.0, 5.0, L)])
+    assert rev.keys.len() == 2
+    assert rev.keys[0].at == 0.0
+    assert rev.keys[1].at == 1.0
+    assert rev.keys[1].value == 5.0
+    assert bframes.anim.Track.value(rev, 1.0) == 5.0
+    // three keys at the same time: the last provided survives
+    let three = bframes.anim.track([k(1.0, 1.0, L), k(1.0, 2.0, L), k(1.0, 3.0, L), k(2.0, 4.0, L)])
+    assert three.keys.len() == 2
+    assert three.keys[0].value == 3.0
+    assert bframes.anim.Track.value(three, 1.0) == 3.0
+    assert bframes.anim.Track.value(three, 0.0) == 3.0
+    // duplicate at the first time: the kept key also defines the before-first value
+    let first_dup = bframes.anim.track([k(0.0, 1.0, L), k(0.0, 7.0, L), k(1.0, 10.0, L)])
+    assert first_dup.keys.len() == 2
+    assert bframes.anim.Track.value(first_dup, -1.0) == 7.0
+    assert bframes.anim.Track.value(first_dup, 0.0) == 7.0
+    assert bframes.anim.Track.active(first_dup, 0.0)
+    // NaN-time keys are dropped
+    let nan = bframes.anim.track([k(0.0, 0.0, L), k(std.f64.NAN, 5.0, L), k(1.0, 10.0, L)])
+    assert nan.keys.len() == 2
+    assert_near(bframes.anim.Track.value(nan, 0.5), 5.0)
+    // duplicate easing: the surviving key's ease is used for its interval
+    let ed = bframes.anim.track([
+        k(0.0, 0.0, L),
+        k(1.0, 10.0, bframes.easing.Easing.EaseInQuad),
+        k(1.0, 10.0, bframes.easing.Easing.Linear),
+    ])
+    assert ed.keys.len() == 2
+    assert_near(bframes.anim.Track.value(ed, 0.5), 5.0)
+}
+
+test "track hand built unsorted keys" {
+    let L = bframes.easing.Easing.Linear
+    let ks: Vec<bframes.anim.Key> = [k(1.0, 10.0, L), k(0.0, 0.0, L)]
+    let tr = bframes.anim.Track { keys: ks }
+    assert bframes.anim.Track.value(tr, -1.0) == 0.0
+    assert_near(bframes.anim.Track.value(tr, 0.5), 5.0)
+    assert bframes.anim.Track.value(tr, 1.0) == 10.0
+    assert bframes.anim.Track.value(tr, 2.0) == 10.0
+    assert bframes.anim.Track.active(tr, 0.5)
+    assert bframes.anim.Track.active(tr, 0.0)
+    assert bframes.anim.Track.active(tr, 1.0)
+    assert !bframes.anim.Track.active(tr, 1.5)
+    assert !bframes.anim.Track.active(tr, -0.5)
+    assert bframes.anim.Track.start(tr) == 0.0
+    assert bframes.anim.Track.end(tr) == 1.0
+    // hand-built duplicate times: the later element in the Vec wins
+    let ks2: Vec<bframes.anim.Key> = [k(1.0, 5.0, L), k(1.0, 9.0, L), k(0.0, 0.0, L)]
+    let tr2 = bframes.anim.Track { keys: ks2 }
+    assert bframes.anim.Track.value(tr2, 1.0) == 9.0
+    assert_near(bframes.anim.Track.value(tr2, 0.5), 4.5)
+}
+
+// --- ColorTrack -------------------------------------------------------------
+
+test "color track mixing" {
+    let L = bframes.easing.Easing.Linear
+    let black = bframes.color.rgb(0, 0, 0)
+    let white = bframes.color.rgb(255, 255, 255)
+    let ct = bframes.anim.color_track([ck(0.0, black, L), ck(2.0, white, L)])
+    assert ct.keys.len() == 2
+    assert_color(bframes.anim.ColorTrack.value(ct, -1.0), 0.0, 0.0, 0.0, 1.0)
+    assert_color(bframes.anim.ColorTrack.value(ct, 0.0), 0.0, 0.0, 0.0, 1.0)
+    assert_color(bframes.anim.ColorTrack.value(ct, 1.0), 0.5, 0.5, 0.5, 1.0)
+    assert_near(bframes.anim.ColorTrack.value(ct, 0.5).r, 0.25)
+    assert_color(bframes.anim.ColorTrack.value(ct, 2.0), 1.0, 1.0, 1.0, 1.0)
+    assert_color(bframes.anim.ColorTrack.value(ct, 5.0), 1.0, 1.0, 1.0, 1.0)
+    assert bframes.anim.ColorTrack.active(ct, 0.0)
+    assert bframes.anim.ColorTrack.active(ct, 1.0)
+    assert bframes.anim.ColorTrack.active(ct, 2.0)
+    assert !bframes.anim.ColorTrack.active(ct, -0.1)
+    assert !bframes.anim.ColorTrack.active(ct, 2.1)
+    assert bframes.anim.ColorTrack.start(ct) == 0.0
+    assert bframes.anim.ColorTrack.end(ct) == 2.0
+    assert bframes.anim.ColorTrack.duration(ct) == 2.0
+    // all four channels lerp straight
+    let c0 = bframes.color.from_f64(1.0, 0.0, 0.0, 0.0)
+    let c1 = bframes.color.from_f64(0.0, 0.5, 1.0, 1.0)
+    let ct2 = bframes.anim.color_track([ck(0.0, c0, L), ck(1.0, c1, L)])
+    assert_color(bframes.anim.ColorTrack.value(ct2, 0.5), 0.5, 0.25, 0.5, 0.5)
+}
+
+test "color track empty single ease unsorted duplicate" {
+    let L = bframes.easing.Easing.Linear
+    let black = bframes.color.rgb(0, 0, 0)
+    let white = bframes.color.rgb(255, 255, 255)
+    let red = bframes.color.rgb(255, 0, 0)
+    let green = bframes.color.rgb(0, 255, 0)
+    // empty -> black
+    let empty = bframes.anim.color_track(Vec.new<bframes.anim.ColorKey>())
+    assert empty.keys.len() == 0
+    assert_color(bframes.anim.ColorTrack.value(empty, 1.0), 0.0, 0.0, 0.0, 1.0)
+    assert !bframes.anim.ColorTrack.active(empty, 1.0)
+    assert bframes.anim.ColorTrack.duration(empty) == 0.0
+    // single key -> constant
+    let one = bframes.anim.color_track([ck(3.0, red, L)])
+    assert_color(bframes.anim.ColorTrack.value(one, 0.0), 1.0, 0.0, 0.0, 1.0)
+    assert_color(bframes.anim.ColorTrack.value(one, 3.0), 1.0, 0.0, 0.0, 1.0)
+    assert_color(bframes.anim.ColorTrack.value(one, 9.0), 1.0, 0.0, 0.0, 1.0)
+    assert bframes.anim.ColorTrack.active(one, 3.0)
+    assert !bframes.anim.ColorTrack.active(one, 3.1)
+    // easing per arriving key
+    let eased = bframes.anim.color_track([ck(0.0, black, L), ck(1.0, white, bframes.easing.Easing.EaseInQuad)])
+    assert_color(bframes.anim.ColorTrack.value(eased, 0.5), 0.25, 0.25, 0.25, 1.0)
+    // unsorted + duplicate time: sorted, later-provided green wins at t = 1
+    let mixed = bframes.anim.color_track([
+        ck(2.0, white, L),
+        ck(0.0, black, L),
+        ck(1.0, red, L),
+        ck(1.0, green, bframes.easing.Easing.Linear),
+    ])
+    assert mixed.keys.len() == 3
+    assert mixed.keys[0].at == 0.0
+    assert mixed.keys[1].at == 1.0
+    assert mixed.keys[2].at == 2.0
+    assert_color(bframes.anim.ColorTrack.value(mixed, 1.0), 0.0, 1.0, 0.0, 1.0)
+    assert_color(bframes.anim.ColorTrack.value(mixed, 0.5), 0.0, 0.5, 0.0, 1.0)
+    assert_color(bframes.anim.ColorTrack.value(mixed, 1.5), 0.5, 1.0, 0.5, 1.0)
+    assert bframes.anim.ColorTrack.active(mixed, 0.0)
+    assert bframes.anim.ColorTrack.active(mixed, 2.0)
+    assert !bframes.anim.ColorTrack.active(mixed, 2.5)
+    assert bframes.anim.ColorTrack.start(mixed) == 0.0
+    assert bframes.anim.ColorTrack.end(mixed) == 2.0
+    // NaN time is dropped, NaN value stays NaN without trapping
+    let nan_time = bframes.anim.color_track([ck(0.0, black, L), ck(std.f64.NAN, red, L), ck(1.0, white, L)])
+    assert nan_time.keys.len() == 2
+    assert_color(bframes.anim.ColorTrack.value(nan_time, 0.5), 0.5, 0.5, 0.5, 1.0)
+    let nan_val = bframes.anim.color_track([ck(0.0, bframes.color.from_f64(std.f64.NAN, 0.0, 0.0, 1.0), L), ck(1.0, white, L)])
+    assert std.f64.is_nan(bframes.anim.ColorTrack.value(nan_val, 0.5).r)
+}
+
+// --- lerp / tween / pulse / stagger -----------------------------------------
+
+test "lerp plain" {
+    assert bframes.anim.lerp(2.0, 4.0, 0.25) == 2.5
+    assert bframes.anim.lerp(2.0, 4.0, 0.0) == 2.0
+    assert bframes.anim.lerp(2.0, 4.0, 1.0) == 4.0
+    assert bframes.anim.lerp(2.0, 4.0, 2.0) == 6.0
+    assert bframes.anim.lerp(2.0, 4.0, -1.0) == 0.0
+    assert bframes.anim.lerp(5.0, 5.0, 0.3) == 5.0
+    assert bframes.anim.lerp(-1.0, 1.0, 0.5) == 0.0
+    assert bframes.anim.lerp(0.0, 0.0, 0.5) == 0.0
+}
+
+test "tween boundaries and easing" {
+    let L = bframes.easing.Easing.Linear
+    // before / at / between / at / after
+    assert bframes.anim.tween(-5.0, 1.0, 3.0, 10.0, 20.0, L) == 10.0
+    assert bframes.anim.tween(0.5, 1.0, 3.0, 10.0, 20.0, L) == 10.0
+    assert bframes.anim.tween(1.0, 1.0, 3.0, 10.0, 20.0, L) == 10.0
+    assert bframes.anim.tween(1.5, 1.0, 3.0, 10.0, 20.0, L) == 12.5
+    assert bframes.anim.tween(2.0, 1.0, 3.0, 10.0, 20.0, L) == 15.0
+    assert bframes.anim.tween(2.5, 1.0, 3.0, 10.0, 20.0, L) == 17.5
+    assert bframes.anim.tween(3.0, 1.0, 3.0, 10.0, 20.0, L) == 20.0
+    assert bframes.anim.tween(5.0, 1.0, 3.0, 10.0, 20.0, L) == 20.0
+    assert bframes.anim.tween(std.f64.NAN, 1.0, 3.0, 10.0, 20.0, L) == 10.0
+    // easing applied to the interior only; endpoints exact
+    assert bframes.anim.tween(2.0, 1.0, 3.0, 10.0, 20.0, bframes.easing.Easing.EaseInQuad) == 12.5
+    assert bframes.anim.tween(1.0, 1.0, 3.0, 10.0, 20.0, bframes.easing.Easing.EaseOutBack) == 10.0
+    assert bframes.anim.tween(3.0, 1.0, 3.0, 10.0, 20.0, bframes.easing.Easing.EaseOutBack) == 20.0
+    assert_near(bframes.anim.tween(2.0, 1.0, 3.0, 0.0, 100.0, bframes.easing.Easing.EaseOutBack), 108.76975)
+    assert bframes.anim.tween(2.0, 1.0, 3.0, 0.0, 100.0, bframes.easing.Easing.EaseOutBack) > 100.0
+    // Hold: step at the end of the window
+    assert bframes.anim.tween(2.999, 1.0, 3.0, 0.0, 10.0, bframes.easing.Easing.Hold) == 0.0
+    assert bframes.anim.tween(3.0, 1.0, 3.0, 0.0, 10.0, bframes.easing.Easing.Hold) == 10.0
+    // zero-length window: hard step at t >= t1
+    assert bframes.anim.tween(0.9, 1.0, 1.0, 0.0, 1.0, L) == 0.0
+    assert bframes.anim.tween(1.0, 1.0, 1.0, 0.0, 1.0, L) == 1.0
+    // reversed window (t1 < t0): hard step at t >= t1
+    assert bframes.anim.tween(0.4, 1.0, 0.5, 5.0, 25.0, L) == 5.0
+    assert bframes.anim.tween(0.5, 1.0, 0.5, 5.0, 25.0, L) == 25.0
+    assert bframes.anim.tween(0.6, 1.0, 0.5, 5.0, 25.0, L) == 25.0
+    // negative values, descending ranges
+    assert bframes.anim.tween(2.0, 1.0, 3.0, 20.0, -20.0, L) == 0.0
+    assert bframes.anim.tween(1.5, 1.0, 3.0, 20.0, -20.0, L) == 10.0
+    // sample sweep stays continuous and finite
+    for i in 0..=60 {
+        let t = i.to_f64() / 20.0
+        let v = bframes.anim.tween(t, 1.0, 3.0, 0.0, 100.0, bframes.easing.Easing.EaseInOutCubic)
+        assert_finite(v)
+        assert v >= -1e-9 && v <= 100.0 + 1e-9
+    }
+}
+
+test "pulse boundaries and envelope" {
+    // outside window
+    assert bframes.anim.pulse(-1.0, 1.0, 3.0, 0.5, 0.5) == 0.0
+    assert bframes.anim.pulse(0.999, 1.0, 3.0, 0.5, 0.5) == 0.0
+    assert bframes.anim.pulse(3.001, 1.0, 3.0, 0.5, 0.5) == 0.0
+    assert bframes.anim.pulse(10.0, 1.0, 3.0, 0.5, 0.5) == 0.0
+    // exact endpoints are 0
+    assert bframes.anim.pulse(1.0, 1.0, 3.0, 0.5, 0.5) == 0.0
+    assert bframes.anim.pulse(3.0, 1.0, 3.0, 0.5, 0.5) == 0.0
+    // rise, hold, fall
+    assert_near(bframes.anim.pulse(1.25, 1.0, 3.0, 0.5, 0.5), 0.5)
+    assert_near(bframes.anim.pulse(1.4, 1.0, 3.0, 0.5, 0.5), 0.8)
+    assert bframes.anim.pulse(1.5, 1.0, 3.0, 0.5, 0.5) == 1.0
+    assert bframes.anim.pulse(2.0, 1.0, 3.0, 0.5, 0.5) == 1.0
+    assert bframes.anim.pulse(2.5, 1.0, 3.0, 0.5, 0.5) == 1.0
+    assert_near(bframes.anim.pulse(2.75, 1.0, 3.0, 0.5, 0.5), 0.5)
+    // zero-fade square pulse: 1 strictly inside, 0 at/outside the endpoints
+    assert bframes.anim.pulse(1.0, 1.0, 3.0, 0.0, 0.0) == 0.0
+    assert bframes.anim.pulse(1.0001, 1.0, 3.0, 0.0, 0.0) == 1.0
+    assert bframes.anim.pulse(2.0, 1.0, 3.0, 0.0, 0.0) == 1.0
+    assert bframes.anim.pulse(2.9999, 1.0, 3.0, 0.0, 0.0) == 1.0
+    assert bframes.anim.pulse(3.0, 1.0, 3.0, 0.0, 0.0) == 0.0
+    // fade_in = 0 only: instant on, fades out
+    assert bframes.anim.pulse(1.0001, 1.0, 3.0, 0.0, 0.5) == 1.0
+    assert_near(bframes.anim.pulse(2.75, 1.0, 3.0, 0.0, 0.5), 0.5)
+    // fade_out = 0 only: fades in, instant off
+    assert_near(bframes.anim.pulse(1.25, 1.0, 3.0, 0.5, 0.0), 0.5)
+    assert bframes.anim.pulse(2.9999, 1.0, 3.0, 0.5, 0.0) == 1.0
+    // fades clamped to the window and scaled when they overlap: still peaks at 1
+    assert bframes.anim.pulse(2.0, 1.0, 3.0, 10.0, 10.0) == 1.0
+    assert_near(bframes.anim.pulse(1.5, 1.0, 3.0, 10.0, 10.0), 0.5)
+    assert_near(bframes.anim.pulse(2.5, 1.0, 3.0, 10.0, 10.0), 0.5)
+    assert bframes.anim.pulse(1.0, 1.0, 3.0, 10.0, 10.0) == 0.0
+    assert bframes.anim.pulse(3.0, 1.0, 3.0, 10.0, 10.0) == 0.0
+    // fades longer than the window clamp to w and then scale down to fit
+    // (fi = fo = w = 2 -> both clamp to 2 -> scale by 0.5 -> 1 / 1)
+    assert_near(bframes.anim.pulse(1.25, 1.0, 3.0, 4.0, 12.0), 0.25)
+    assert_near(bframes.anim.pulse(1.5, 1.0, 3.0, 4.0, 12.0), 0.5)
+    assert bframes.anim.pulse(2.0, 1.0, 3.0, 4.0, 12.0) == 1.0
+    assert_near(bframes.anim.pulse(2.5, 1.0, 3.0, 4.0, 12.0), 0.5)
+    // negative fades behave like zero
+    assert bframes.anim.pulse(2.0, 1.0, 3.0, -1.0, -1.0) == 1.0
+    assert bframes.anim.pulse(1.0001, 1.0, 3.0, -1.0, -1.0) == 1.0
+    // degenerate windows
+    assert bframes.anim.pulse(1.0, 1.0, 1.0, 0.5, 0.5) == 0.0
+    assert bframes.anim.pulse(0.5, 2.0, 1.0, 0.5, 0.5) == 0.0
+    assert bframes.anim.pulse(1.5, 2.0, 1.0, 0.5, 0.5) == 0.0
+    // NaN inputs are safe
+    assert bframes.anim.pulse(std.f64.NAN, 1.0, 3.0, 0.5, 0.5) == 0.0
+    assert bframes.anim.pulse(2.0, 1.0, 3.0, std.f64.NAN, std.f64.NAN) == 1.0
+    assert bframes.anim.pulse(2.0, std.f64.NAN, 3.0, 0.5, 0.5) == 0.0
+    assert bframes.anim.pulse(2.0, 1.0, std.f64.NAN, 0.5, 0.5) == 0.0
+    // unit window, common shape
+    assert bframes.anim.pulse(0.0, 0.0, 1.0, 0.2, 0.2) == 0.0
+    assert_near(bframes.anim.pulse(0.1, 0.0, 1.0, 0.2, 0.2), 0.5)
+    assert bframes.anim.pulse(0.5, 0.0, 1.0, 0.2, 0.2) == 1.0
+    assert_near(bframes.anim.pulse(0.9, 0.0, 1.0, 0.2, 0.2), 0.5)
+    assert bframes.anim.pulse(1.0, 0.0, 1.0, 0.2, 0.2) == 0.0
+}
+
+test "pulse sampled range" {
+    let fi_opts: Vec<f64> = [0.0, 0.2, 0.5, 1.0, 3.0]
+    let fo_opts: Vec<f64> = [0.0, 0.3, 0.5, 1.0, 3.0]
+    for a in 0..fi_opts.len() {
+        for b in 0..fo_opts.len() {
+            let fi = fi_opts[a]
+            let fo = fo_opts[b]
+            for i in 0..=100 {
+                let t = i.to_f64() / 100.0
+                let v = bframes.anim.pulse(t, 0.0, 1.0, fi, fo)
+                assert_finite(v)
+                assert v >= 0.0 && v <= 1.0
+            }
+        }
+    }
+}
+
+test "stagger boundaries and easing" {
+    let L = bframes.easing.Easing.Linear
+    // before start, at start, mid, at end, after end
+    assert bframes.anim.stagger(0, -5.0, 1.0, 0.5, 1.0, L) == 0.0
+    assert bframes.anim.stagger(0, 0.5, 1.0, 0.5, 1.0, L) == 0.0
+    assert bframes.anim.stagger(0, 1.0, 1.0, 0.5, 1.0, L) == 0.0
+    assert bframes.anim.stagger(0, 1.5, 1.0, 0.5, 1.0, L) == 0.5
+    assert bframes.anim.stagger(0, 2.0, 1.0, 0.5, 1.0, L) == 1.0
+    assert bframes.anim.stagger(0, 3.0, 1.0, 0.5, 1.0, L) == 1.0
+    // item i starts at start + i * step
+    assert bframes.anim.stagger(2, 2.0, 1.0, 0.5, 1.0, L) == 0.0
+    assert bframes.anim.stagger(2, 2.25, 1.0, 0.5, 1.0, L) == 0.25
+    assert bframes.anim.stagger(2, 2.5, 1.0, 0.5, 1.0, L) == 0.5
+    assert bframes.anim.stagger(2, 3.0, 1.0, 0.5, 1.0, L) == 1.0
+    assert bframes.anim.stagger(4, 3.5, 1.0, 0.5, 1.0, L) == 0.5
+    // easing applied to the local progress
+    assert bframes.anim.stagger(1, 1.75, 1.0, 0.5, 1.0, bframes.easing.Easing.EaseInQuad) == 0.0625
+    assert bframes.anim.stagger(1, 2.25, 1.0, 0.5, 1.0, bframes.easing.Easing.EaseOutQuad) == 0.9375
+    assert_near(bframes.anim.stagger(0, 0.5, 0.0, 0.0, 1.0, bframes.easing.Easing.EaseOutBack), 1.0876975)
+    assert bframes.anim.stagger(0, 1.0, 0.0, 0.0, 1.0, bframes.easing.Easing.EaseOutBack) == 1.0
+    // zero / negative duration: hard step at the item's start
+    assert bframes.anim.stagger(0, 0.99, 1.0, 0.5, 0.0, L) == 0.0
+    assert bframes.anim.stagger(0, 1.0, 1.0, 0.5, 0.0, L) == 1.0
+    assert bframes.anim.stagger(1, 1.49, 1.0, 0.5, 0.0, L) == 0.0
+    assert bframes.anim.stagger(1, 1.5, 1.0, 0.5, 0.0, L) == 1.0
+    assert bframes.anim.stagger(1, 1.49, 1.0, 0.5, -2.0, L) == 0.0
+    assert bframes.anim.stagger(1, 1.5, 1.0, 0.5, -2.0, L) == 1.0
+    // zero step: all items share the same start
+    assert bframes.anim.stagger(7, 1.5, 1.0, 0.0, 1.0, L) == 0.5
+    // large index does not overflow or trap
+    assert bframes.anim.stagger(1000000, 0.0, 0.0, 0.001, 0.5, L) == 0.0
+    assert bframes.anim.stagger(1000000, 2000.0, 0.0, 0.001, 0.5, L) == 1.0
+    // NaN safety
+    assert bframes.anim.stagger(0, std.f64.NAN, 0.0, 0.1, 1.0, L) == 0.0
+    assert bframes.anim.stagger(0, 0.5, 0.0, 0.0, std.f64.NAN, L) == 0.0
+    assert bframes.anim.stagger(0, 0.5, 0.0, 0.0, 0.0, L) == 1.0
+    // sweep
+    for i in 0..10 {
+        for j in 0..=40 {
+            let v = bframes.anim.stagger(i, j.to_f64() / 10.0, 0.0, 0.1, 0.5, bframes.easing.Easing.EaseOutCubic)
+            assert_finite(v)
+            assert v >= 0.0 && v <= 1.0
+        }
+    }
+}

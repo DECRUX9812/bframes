@@ -1,0 +1,517 @@
+namespace bframes.render
+
+// ============================================================================
+// bframes.render — walks a bframes.scene.Node tree and rasterises it through
+// bframes.canvas + bframes.text.
+//
+// PUBLIC API
+//   fn draw(mut c: bframes.canvas.Canvas, root: bframes.scene.Node, fonts: [bframes.text.Font])
+//
+// Semantics:
+//   world = geom.then(node.transform, parent_world) (= parent o node, standard scene
+//   hierarchy: node local -> parent -> canvas); alpha multiplies down and is
+//   clamped to 0..1. Nodes with alpha <= 0.0005, non-finite transforms/coords, or
+//   degenerate geometry (w/h <= 0, r <= 0, empty/short point lists) draw nothing.
+//   Own shape is drawn first, then children in order. Groups have no own shape.
+//   Stroke width scales by geom.scale_factor(world) (uniform approximation).
+//   Text with a gradient paint uses the gradient's `from` colour (limitation).
+//   Gradient paints have their control points transformed into canvas space.
+// ============================================================================
+
+const ALPHA_EPS: f64 = 0.0005
+const AXIS_EPS: f64 = 1.0e-12
+const MAX_DEPTH: u64 = 4096
+
+priv fn finite(x: f64) -> bool { std.f64.is_finite(x) }
+
+priv fn fabs(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+
+priv fn fmin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+priv fn fmax(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+priv fn clamp01(x: f64) -> f64 {
+    if x != x { 0.0 } else if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn tf_finite(t: bframes.geom.Transform) -> bool {
+    finite(t.a) && finite(t.b) && finite(t.c) && finite(t.d) && finite(t.e) && finite(t.f)
+}
+
+priv fn col_alpha(col: bframes.color.Color, k: f64) -> bframes.color.Color {
+    let a = col.a * k
+    let s = if a == a { a } else { 0.0 }
+    bframes.color.with_alpha(col, s)
+}
+
+// Transforms a fill paint into canvas space and multiplies its alpha by `alpha`.
+priv fn adj_paint(p: bframes.canvas.Paint, world: bframes.geom.Transform, alpha: f64) -> bframes.canvas.Paint {
+    match p {
+        .Solid(col) => .Solid(col_alpha(col, alpha))
+        .Linear(g) => {
+            let p0 = bframes.geom.apply(world, g.x1, g.y1)
+            let p1 = bframes.geom.apply(world, g.x2, g.y2)
+            if !finite(p0.0) || !finite(p0.1) || !finite(p1.0) || !finite(p1.1) {
+                bframes.canvas.Paint.Solid(col_alpha(g.from, alpha))
+            } else {
+                bframes.canvas.Paint.Linear(bframes.canvas.LinearGrad { x1: p0.0, y1: p0.1, x2: p1.0, y2: p1.1, from: col_alpha(g.from, alpha), to: col_alpha(g.to, alpha) })
+            }
+        }
+        .Radial(g) => {
+            let pc = bframes.geom.apply(world, g.cx, g.cy)
+            let r = g.r * bframes.geom.scale_factor(world)
+            if !finite(pc.0) || !finite(pc.1) || !finite(r) || r <= 0.0 {
+                bframes.canvas.Paint.Solid(col_alpha(g.from, alpha))
+            } else {
+                bframes.canvas.Paint.Radial(bframes.canvas.RadialGrad { cx: pc.0, cy: pc.1, r: r, from: col_alpha(g.from, alpha), to: col_alpha(g.to, alpha) })
+            }
+        }
+    }
+}
+
+priv fn push_tf(mut v: Vec<f64>, t: bframes.geom.Transform, x: f64, y: f64) {
+    v.push(t.a * x + t.c * y + t.e)
+    v.push(t.b * x + t.d * y + t.f)
+}
+
+// Appends the rounded-rect outline (local 0..w x 0..h, radius r) transformed by `t`.
+priv fn push_round_rect(mut v: Vec<f64>, t: bframes.geom.Transform, w: f64, h: f64, r: f64) {
+    let segs: u64 = 10
+    let half_pi = std.f64.HALF_PI
+    push_tf(mut v, t, r, 0.0)
+    // top-right quadrant: centre (w-r, r), angle -90..0
+    for i in 0..=segs {
+        let a = (0.0 - half_pi) + half_pi * i.to_f64() / segs.to_f64()
+        push_tf(mut v, t, (w - r) + r * std.f64.cos(a), r + r * std.f64.sin(a))
+    }
+    // bottom-right: centre (w-r, h-r), angle 0..90
+    for i in 0..=segs {
+        let a = half_pi * i.to_f64() / segs.to_f64()
+        push_tf(mut v, t, (w - r) + r * std.f64.cos(a), (h - r) + r * std.f64.sin(a))
+    }
+    // bottom-left: centre (r, h-r), angle 90..180
+    for i in 0..=segs {
+        let a = half_pi + half_pi * i.to_f64() / segs.to_f64()
+        push_tf(mut v, t, r + r * std.f64.cos(a), (h - r) + r * std.f64.sin(a))
+    }
+    // top-left: centre (r, r), angle 180..270
+    for i in 0..=segs {
+        let a = std.f64.PI + half_pi * i.to_f64() / segs.to_f64()
+        push_tf(mut v, t, r + r * std.f64.cos(a), r + r * std.f64.sin(a))
+    }
+}
+
+// Appends a full ellipse polygon transformed by `t`.
+priv fn push_ellipse(mut v: Vec<f64>, t: bframes.geom.Transform, rx: f64, ry: f64) {
+    let segs: u64 = 72
+    for i in 0..segs {
+        let a = std.f64.TAU * i.to_f64() / segs.to_f64()
+        push_tf(mut v, t, rx * std.f64.cos(a), ry * std.f64.sin(a))
+    }
+}
+
+// Draws the stroke of a point list already in canvas space.
+priv fn stroke_pts(mut c: bframes.canvas.Canvas, n: bframes.scene.Node, world: bframes.geom.Transform, alpha: f64, pts: [f64], closed: bool) {
+    match n.stroke {
+        .Some(col) => {
+            let sw = n.stroke_width * bframes.geom.scale_factor(world)
+            if finite(sw) && sw > 0.0 {
+                bframes.canvas.stroke_polyline(mut c, pts, sw, col_alpha(col, alpha), closed)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn draw_rect(mut c: bframes.canvas.Canvas, n: bframes.scene.Node, w: f64, h: f64, rx: f64, world: bframes.geom.Transform, alpha: f64, mut scratch: Vec<f64>) {
+    if !finite(w) || !finite(h) || w <= 0.0 || h <= 0.0 { return }
+    let r0 = if finite(rx) && rx > 0.0 { rx } else { 0.0 }
+    let r = r0
+    let rmax = fmin(w, h) * 0.5
+    if r > rmax { r = rmax }
+    // fill
+    match n.paint {
+        .Some(p) => {
+            let p2 = adj_paint(p, world, alpha)
+            if fabs(world.b) <= AXIS_EPS && fabs(world.c) <= AXIS_EPS && fabs(world.a) > AXIS_EPS && fabs(world.d) > AXIS_EPS {
+                let px = world.e
+                let qx = world.a * w + world.e
+                let py = world.f
+                let qy = world.d * h + world.f
+                let x0 = fmin(px, qx)
+                let y0 = fmin(py, qy)
+                let ww = fabs(qx - px)
+                let hh = fabs(qy - py)
+                if ww > 0.0 && hh > 0.0 {
+                    if r <= 0.0 {
+                        bframes.canvas.fill_rect(mut c, x0, y0, ww, hh, p2)
+                    } else {
+                        let sc = std.f64.sqrt(fabs(world.a * world.d))
+                        let rs = r * sc
+                        if !finite(rs) { rs = 0.0 }
+                        let m2 = fmin(ww, hh) * 0.5
+                        if rs > m2 { rs = m2 }
+                        if rs <= 0.0 {
+                            bframes.canvas.fill_rect(mut c, x0, y0, ww, hh, p2)
+                        } else {
+                            bframes.canvas.fill_round_rect(mut c, x0, y0, ww, hh, rs, p2)
+                        }
+                    }
+                }
+            } else {
+                scratch.clear()
+                if r <= 0.0 {
+                    push_tf(mut scratch, world, 0.0, 0.0)
+                    push_tf(mut scratch, world, w, 0.0)
+                    push_tf(mut scratch, world, w, h)
+                    push_tf(mut scratch, world, 0.0, h)
+                } else {
+                    push_round_rect(mut scratch, world, w, h, r)
+                }
+                bframes.canvas.fill_polygon(mut c, scratch.view_of(), p2)
+            }
+        }
+        .None => {}
+    }
+    // stroke
+    match n.stroke {
+        .Some(col) => {
+            let sw = n.stroke_width * bframes.geom.scale_factor(world)
+            if finite(sw) && sw > 0.0 {
+                scratch.clear()
+                if r <= 0.0 {
+                    push_tf(mut scratch, world, 0.0, 0.0)
+                    push_tf(mut scratch, world, w, 0.0)
+                    push_tf(mut scratch, world, w, h)
+                    push_tf(mut scratch, world, 0.0, h)
+                } else {
+                    push_round_rect(mut scratch, world, w, h, r)
+                }
+                bframes.canvas.stroke_polyline(mut c, scratch.view_of(), sw, col_alpha(col, alpha), true)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn draw_circle_like(mut c: bframes.canvas.Canvas, n: bframes.scene.Node, rx: f64, ry: f64, world: bframes.geom.Transform, alpha: f64, mut scratch: Vec<f64>) {
+    if !finite(rx) || !finite(ry) || rx <= 0.0 || ry <= 0.0 { return }
+    let fast = fabs(world.b) <= AXIS_EPS && fabs(world.c) <= AXIS_EPS && fabs(world.a) > AXIS_EPS && fabs(world.d) > AXIS_EPS
+    let cx = world.e
+    let cy = world.f
+    let ax = fabs(world.a)
+    let ay = fabs(world.d)
+    match n.paint {
+        .Some(p) => {
+            let p2 = adj_paint(p, world, alpha)
+            if fast {
+                let sx = rx * ax
+                let sy = ry * ay
+                if sx > 0.0 && sy > 0.0 {
+                    if fabs(sx - sy) <= 1.0e-9 * fmax(sx, sy) {
+                        bframes.canvas.fill_circle(mut c, cx, cy, sx, p2)
+                    } else {
+                        bframes.canvas.fill_ellipse(mut c, cx, cy, sx, sy, p2)
+                    }
+                }
+            } else {
+                scratch.clear()
+                push_ellipse(mut scratch, world, rx, ry)
+                bframes.canvas.fill_polygon(mut c, scratch.view_of(), p2)
+            }
+        }
+        .None => {}
+    }
+    match n.stroke {
+        .Some(col) => {
+            let sw = n.stroke_width * bframes.geom.scale_factor(world)
+            if finite(sw) && sw > 0.0 {
+                scratch.clear()
+                push_ellipse(mut scratch, world, rx, ry)
+                bframes.canvas.stroke_polyline(mut c, scratch.view_of(), sw, col_alpha(col, alpha), true)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn draw_poly(mut c: bframes.canvas.Canvas, n: bframes.scene.Node, pts: [f64], world: bframes.geom.Transform, alpha: f64, mut scratch: Vec<f64>) {
+    let count = pts.len() - (pts.len() % 2)
+    if count < 2 { return }
+    let i: u64 = 0
+    while i < count {
+        if !finite(pts[i]) || !finite(pts[i + 1]) { return }
+        i += 2
+    }
+    // fill
+    if count >= 6 {
+        match n.paint {
+            .Some(p) => {
+                let p2 = adj_paint(p, world, alpha)
+                scratch.clear()
+                i = 0
+                while i < count {
+                    push_tf(mut scratch, world, pts[i], pts[i + 1])
+                    i += 2
+                }
+                bframes.canvas.fill_polygon(mut c, scratch.view_of(), p2)
+            }
+            .None => {}
+        }
+    }
+    // stroke
+    if count >= 4 {
+        match n.stroke {
+            .Some(col) => {
+                let sw = n.stroke_width * bframes.geom.scale_factor(world)
+                if finite(sw) && sw > 0.0 {
+                    scratch.clear()
+                    i = 0
+                    while i < count {
+                        push_tf(mut scratch, world, pts[i], pts[i + 1])
+                        i += 2
+                    }
+                    bframes.canvas.stroke_polyline(mut c, scratch.view_of(), sw, col_alpha(col, alpha), true)
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+// Flushes one flattened path subpath (points already in canvas space).
+priv fn flush_subpath(mut c: bframes.canvas.Canvas, n: bframes.scene.Node, pts: [f64], was_closed: bool, world: bframes.geom.Transform, alpha: f64) {
+    let count = pts.len() / 2
+    if count >= 3 {
+        match n.paint {
+            .Some(p) => {
+                let p2 = adj_paint(p, world, alpha)
+                bframes.canvas.fill_polygon(mut c, pts, p2)
+            }
+            .None => {}
+        }
+    }
+    if count >= 2 {
+        stroke_pts(mut c, n, world, alpha, pts, was_closed)
+    }
+}
+
+priv fn cmds_finite(cmds: [bframes.scene.Cmd]) -> bool {
+    for cmd in cmds {
+        match cmd {
+            .Move { x, y } => { if !finite(x) || !finite(y) { return false } }
+            .Line { x, y } => { if !finite(x) || !finite(y) { return false } }
+            .Quad { cx, cy, x, y } => { if !finite(cx) || !finite(cy) || !finite(x) || !finite(y) { return false } }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => { if !finite(c1x) || !finite(c1y) || !finite(c2x) || !finite(c2y) || !finite(x) || !finite(y) { return false } }
+            .Close => {}
+        }
+    }
+    true
+}
+
+priv fn draw_path(mut c: bframes.canvas.Canvas, n: bframes.scene.Node, cmds: [bframes.scene.Cmd], world: bframes.geom.Transform, alpha: f64, mut scratch: Vec<f64>) {
+    if !cmds_finite(cmds) { return }
+    let segs: u64 = 20
+    let started = false
+    let closed = false
+    let cx = 0.0
+    let cy = 0.0
+    let sx = 0.0
+    let sy = 0.0
+    scratch.clear()
+    for cmd in cmds {
+        match cmd {
+            .Move { x, y } => {
+                if started {
+                    flush_subpath(mut c, n, scratch.view_of(), closed, world, alpha)
+                    scratch.clear()
+                }
+                started = true
+                closed = false
+                cx = x
+                cy = y
+                sx = x
+                sy = y
+                push_tf(mut scratch, world, x, y)
+            }
+            .Line { x, y } => {
+                if !started {
+                    started = true
+                    closed = false
+                    cx = 0.0
+                    cy = 0.0
+                    push_tf(mut scratch, world, 0.0, 0.0)
+                }
+                cx = x
+                cy = y
+                push_tf(mut scratch, world, x, y)
+            }
+            .Quad { cx: qx, cy: qy, x, y } => {
+                if !started {
+                    started = true
+                    closed = false
+                    cx = 0.0
+                    cy = 0.0
+                    push_tf(mut scratch, world, 0.0, 0.0)
+                }
+                let x0 = cx
+                let y0 = cy
+                for i in 1..=segs {
+                    let t = i.to_f64() / segs.to_f64()
+                    let mt = 1.0 - t
+                    let bx = mt * mt * x0 + 2.0 * mt * t * qx + t * t * x
+                    let by = mt * mt * y0 + 2.0 * mt * t * qy + t * t * y
+                    push_tf(mut scratch, world, bx, by)
+                }
+                cx = x
+                cy = y
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                if !started {
+                    started = true
+                    closed = false
+                    cx = 0.0
+                    cy = 0.0
+                    push_tf(mut scratch, world, 0.0, 0.0)
+                }
+                let x0 = cx
+                let y0 = cy
+                for i in 1..=segs {
+                    let t = i.to_f64() / segs.to_f64()
+                    let mt = 1.0 - t
+                    let a = mt * mt * mt
+                    let b = 3.0 * mt * mt * t
+                    let cc = 3.0 * mt * t * t
+                    let d = t * t * t
+                    let bx = a * x0 + b * c1x + cc * c2x + d * x
+                    let by = a * y0 + b * c1y + cc * c2y + d * y
+                    push_tf(mut scratch, world, bx, by)
+                }
+                cx = x
+                cy = y
+            }
+            .Close => {
+                if started {
+                    closed = true
+                    flush_subpath(mut c, n, scratch.view_of(), true, world, alpha)
+                    scratch.clear()
+                    // after Close the current point returns to the subpath start
+                    cx = sx
+                    cy = sy
+                    push_tf(mut scratch, world, sx, sy)
+                    closed = false
+                }
+            }
+        }
+    }
+    if started {
+        flush_subpath(mut c, n, scratch.view_of(), closed, world, alpha)
+        scratch.clear()
+    }
+}
+
+priv fn draw_line(mut c: bframes.canvas.Canvas, n: bframes.scene.Node, x2: f64, y2: f64, world: bframes.geom.Transform, alpha: f64, mut scratch: Vec<f64>) {
+    if !finite(x2) || !finite(y2) { return }
+    match n.stroke {
+        .Some(col) => {
+            let sw = n.stroke_width * bframes.geom.scale_factor(world)
+            if finite(sw) && sw > 0.0 {
+                let p0 = bframes.geom.apply(world, 0.0, 0.0)
+                let p1 = bframes.geom.apply(world, x2, y2)
+                if finite(p0.0) && finite(p0.1) && finite(p1.0) && finite(p1.1) {
+                    scratch.clear()
+                    scratch.push(p0.0)
+                    scratch.push(p0.1)
+                    scratch.push(p1.0)
+                    scratch.push(p1.1)
+                    bframes.canvas.stroke_polyline(mut c, scratch.view_of(), sw, col_alpha(col, alpha), false)
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn draw_text(mut c: bframes.canvas.Canvas, n: bframes.scene.Node, s: str, font: u64, size: f64, align: bframes.geom.Align, tracking: f64, world: bframes.geom.Transform, alpha: f64, fonts: [bframes.text.Font]) {
+    if fonts.len() == 0 || font >= fonts.len() { return }
+    if s.len() == 0 { return }
+    if !finite(size) || size <= 0.0 { return }
+    if bframes.geom.scale_factor(world) <= 1.0e-12 { return }
+    let tr = if finite(tracking) { tracking } else { 0.0 }
+    match n.paint {
+        .Some(p) => {
+            let base = match p {
+                .Solid(col) => col
+                .Linear(g) => g.from
+                .Radial(g) => g.from
+            }
+            let col = col_alpha(base, alpha)
+            bframes.text.draw(mut c, fonts[font], s, size, col, align, tr, world)
+        }
+        .None => {}
+    }
+}
+
+priv fn draw_node(mut c: bframes.canvas.Canvas, n: bframes.scene.Node, parent: bframes.geom.Transform, parent_alpha: f64, fonts: [bframes.text.Font], mut scratch: Vec<f64>, depth: u64) {
+    if depth > MAX_DEPTH { return }
+    let world = bframes.geom.then(n.transform, parent)
+    if !tf_finite(world) { return }
+    let na = if finite(n.alpha) { n.alpha } else { 0.0 }
+    let alpha = clamp01(parent_alpha) * clamp01(na)
+    if alpha <= ALPHA_EPS { return }
+
+    // Clip: transform the local clip rect's 4 corners into canvas space (AABB).
+    let clipped = false
+    let rx0 = 0.0
+    let ry0 = 0.0
+    let rw = 0.0
+    let rh = 0.0
+    if n.clip is .Some(cl) {
+        if !finite(cl.x) || !finite(cl.y) || !finite(cl.w) || !finite(cl.h) || cl.w <= 0.0 || cl.h <= 0.0 { return }
+        let c0 = bframes.geom.apply(world, cl.x, cl.y)
+        let c1 = bframes.geom.apply(world, cl.x + cl.w, cl.y)
+        let c2 = bframes.geom.apply(world, cl.x + cl.w, cl.y + cl.h)
+        let c3 = bframes.geom.apply(world, cl.x, cl.y + cl.h)
+        if !finite(c0.0) || !finite(c0.1) || !finite(c1.0) || !finite(c1.1) || !finite(c2.0) || !finite(c2.1) || !finite(c3.0) || !finite(c3.1) { return }
+        rx0 = fmin(fmin(c0.0, c1.0), fmin(c2.0, c3.0))
+        let rx1 = fmax(fmax(c0.0, c1.0), fmax(c2.0, c3.0))
+        ry0 = fmin(fmin(c0.1, c1.1), fmin(c2.1, c3.1))
+        let ry1 = fmax(fmax(c0.1, c1.1), fmax(c2.1, c3.1))
+        rw = rx1 - rx0
+        rh = ry1 - ry0
+        if !finite(rw) || !finite(rh) || rw <= 0.0 || rh <= 0.0 { return }
+        bframes.canvas.push_clip(mut c, rx0, ry0, rw, rh)
+        clipped = true
+    }
+
+    // Own shape (or group children).
+    match n.kind {
+        .Group(gs) => {
+            for ch in gs {
+                draw_node(mut c, ch, world, alpha, fonts, mut scratch, depth + 1)
+            }
+        }
+        .Rect { w, h, rx } => draw_rect(mut c, n, w, h, rx, world, alpha, mut scratch)
+        .Circle { r } => draw_circle_like(mut c, n, r, r, world, alpha, mut scratch)
+        .Ellipse { rx, ry } => draw_circle_like(mut c, n, rx, ry, world, alpha, mut scratch)
+        .Line { x2, y2 } => draw_line(mut c, n, x2, y2, world, alpha, mut scratch)
+        .Poly { pts } => draw_poly(mut c, n, pts.view_of(), world, alpha, mut scratch)
+        .Path { cmds } => draw_path(mut c, n, cmds.view_of(), world, alpha, mut scratch)
+        .Text { s, font, size, align, tracking } => draw_text(mut c, n, s, font, size, align, tracking, world, alpha, fonts)
+    }
+
+    for ch in n.children {
+        draw_node(mut c, ch, world, alpha, fonts, mut scratch, depth + 1)
+    }
+
+    if clipped {
+        bframes.canvas.pop_clip(mut c)
+    }
+}
+
+// Rasterises the scene tree into the canvas (which keeps whatever is already in it;
+// callers clear it first). `fonts` are the fonts Text nodes index into by `font`.
+pub fn draw(mut c: bframes.canvas.Canvas, root: bframes.scene.Node, fonts: [bframes.text.Font]) {
+    let scratch: Vec<f64> = Vec.with_capacity<f64>(512)
+    draw_node(mut c, root, bframes.geom.identity(), 1.0, fonts, mut scratch, 0)
+}
