@@ -15,6 +15,10 @@ function, timelines are values, and the whole thing renders fast enough to itera
 > **Launch film:** `out/launch.mp4` — *"It's written in Blood."* (46 s, 1920×1080, 30 fps,
 > original score + narrator generated entirely in Blood). Read `docs/LAUNCH_BRIEF.md` for the
 > full cue sheet.
+>
+> **New to Blood?** Start with [`docs/BEGINNER_GUIDE.md`](docs/BEGINNER_GUIDE.md) and the
+> 54-second companion film `out/guide.mp4` (*"BLOOD in 54 seconds"* — rendered at 60 fps by
+> this repo).
 
 ## What is in the box (all pure Blood)
 
@@ -92,6 +96,11 @@ Needs Blood 0.0.19 with Clang 21 (this machine: `~/.local/bin/bloodw` wraps the 
 ./build/features score out/features_score.wav
 ./build/bframes render features.main out/features.mp4 --workers 8 --audio out/features_score.wav --skip-build
 
+# 4) the beginner guide — 54.5 s, 60 fps, score + narrator
+~/.local/bin/bloodw build -o build/guide_score guide_score.main
+./build/guide_score                        # out/guide_score.wav + out/guide_audio.wav
+./build/bframes render guide.main out/guide.mp4 --workers 9 --audio out/guide_audio.wav
+
 # stills / posters / helpers
 ./build/launch still 470 work/f470.ppm
 ./build/bframes ppm2png work/f470.ppm out/poster.png --scale 1
@@ -117,6 +126,7 @@ from Blood; the same pipeline can be called directly: `render_range`, `still_ppm
 | **bframes — features** | `features.main` → `examples/features/` | `out/features.mp4` (24 s, 1920×1080@30) | typography, easing curves, geometry compositing, audio-reactive bars, end card — own synthesized soundtrack (120 BPM D minor) |
 | **hello** (fframes port) | `hello.main` → `examples/hello/` | `out/hello.mp4` (10 s, 1920×1080@30) | faithful port of the fframes hello-world example |
 | **Bob — rebuilt in Blood** | `bobfilm.main` → `examples/bobfilm/` | `out/bob.mp4` (27.6 s, 1920×1080@30) | companion launch film: the sibling `bob-blood` project's Blood-rendered, path-traced models (V8 engine, studio product, gear train, teapot, guitar, sneaker, lamp, skyline, material spheres) framed in a dark gallery, with its own Blood score + narrator |
+| **BLOOD in 54 seconds** | `guide.main` → `examples/guide/` | `out/guide.mp4` (54.5 s, 1920×1080@60) | beginner guide film: terminal hook, "A systems language", hello world + exit code, types, errors as values (`?` / catch), `needs`/`fails` signatures, borrow/`mut`/`move`, `blood new app` → run, end card; own 120 BPM score (`out/guide_score.wav`) + 9 narrator stems (`assets/voice_guide/`) -> `out/guide_audio.wav`; companion text in `docs/BEGINNER_GUIDE.md` |
 
 Posters / contact sheets: `out/launch_poster.png`, `out/launch_poster_just_blood.jpg`,
 `out/launch_poster_endcard.jpg`, `out/launch_contact.jpg`, `out/features_poster.png`,

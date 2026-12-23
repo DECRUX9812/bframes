@@ -1,0 +1,922 @@
+namespace guide
+
+// ============================================================================
+// guide — "BLOOD in 54 seconds": a beginner guide film, written in Blood.
+// ============================================================================
+//
+// 1920x1080, 60 fps, 54.5 s (3270 frames). Every frame is a scene tree returned
+// by draw(Frame) and rasterised by bframes itself; the score is synthesised by
+// bframes.audio in examples/guide_score. ffmpeg is only the final H.264 muxer.
+//
+//   00 0.0 - 4.5   intro       one terminal line, the title slams in
+//   01 4.5 - 11.5  what is Blood   systems language + memory-check scan
+//   02 11.5 - 21.5 hello, Blood    main / exit code, then let + types
+//   03 21.5 - 29.5 errors are values   "?" passes it up, catch handles it
+//   04 29.5 - 36.5 the signature   needs { } / fails { }
+//   05 36.5 - 43.5 ownership      borrow / change with mut / move
+//   06 43.5 - 49.5 run it         four terminal lines
+//   07 49.5 - 54.5 your turn      blood new app + links + tagline
+// ============================================================================
+
+const W: f64 = 1920.0
+const H: f64 = 1080.0
+const FPS: u64 = 60
+const DUR: f64 = 54.5
+
+// font indices (order of font paths in main)
+const F_ANTON: u64 = 0
+const F_BRAND: u64 = 1
+const F_COND: u64 = 2
+const F_MONO: u64 = 3
+const F_ITAL: u64 = 4
+
+// ---------------------------------------------------------------- palette ----
+fn col_ink(a: f64) -> bframes.color.Color { bframes.color.rgba(8, 6, 14, a) }
+fn col_panel(a: f64) -> bframes.color.Color { bframes.color.rgba(15, 12, 24, a) }
+fn col_panel2(a: f64) -> bframes.color.Color { bframes.color.rgba(23, 19, 34, a) }
+fn col_line(a: f64) -> bframes.color.Color { bframes.color.rgba(48, 40, 62, a) }
+fn col_bone(a: f64) -> bframes.color.Color { bframes.color.rgba(244, 239, 230, a) }
+fn col_mist(a: f64) -> bframes.color.Color { bframes.color.rgba(155, 149, 168, a) }
+fn col_dim(a: f64) -> bframes.color.Color { bframes.color.rgba(93, 86, 108, a) }
+fn col_blood(a: f64) -> bframes.color.Color { bframes.color.rgba(255, 42, 60, a) }
+fn col_oxa(a: f64) -> bframes.color.Color { bframes.color.rgba(120, 16, 30, a) }
+fn col_ember(a: f64) -> bframes.color.Color { bframes.color.rgba(255, 122, 74, a) }
+fn col_amber(a: f64) -> bframes.color.Color { bframes.color.rgba(255, 200, 87, a) }
+fn col_cyan(a: f64) -> bframes.color.Color { bframes.color.rgba(126, 232, 255, a) }
+fn col_green(a: f64) -> bframes.color.Color { bframes.color.rgba(110, 240, 168, a) }
+fn col_black(a: f64) -> bframes.color.Color { bframes.color.rgba(0, 0, 0, a) }
+
+// ------------------------------------------------------------------ math ----
+fn sat(x: f64) -> f64 {
+    if !(x > 0.0) { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+fn mixf(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+fn tw(t: f64, a: f64, b: f64, e: bframes.easing.Easing) -> f64 {
+    if b <= a {
+        if t >= b { 1.0 } else { 0.0 }
+    } else {
+        bframes.easing.ease(e, sat((t - a) / (b - a)))
+    }
+}
+
+fn tw_expo(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseOutExpo) }
+fn tw_exc(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseOutCubic) }
+fn tw_exq(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseOutQuad) }
+fn tw_eio(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseInOutCubic) }
+fn tw_eic(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseInCubic) }
+fn tw_eob(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseOutBack) }
+
+fn hash01(i: u64, j: u64, salt: f64) -> f64 {
+    let v = std.f64.sin(i.to_f64() * 12.9898 + j.to_f64() * 78.233 + salt * 37.719) * 43758.5453
+    v - std.f64.floor(v)
+}
+
+// ---------------------------------------------------------------- strings ---
+fn prefix(s: str, n: u64) -> str {
+    if n >= s.len() { s.clone() } else { s[0..n].clone() }
+}
+
+fn typed_n(s: str, t: f64, t0: f64, cps: f64) -> u64 {
+    if t <= t0 { 0 } else {
+        let n = ((t - t0) * cps).to_u64()
+        if n > s.len() { s.len() } else { n }
+    }
+}
+
+fn timecode(t: f64) -> str {
+    let s = t.to_u64()
+    let m = s / 60
+    let ss = s % 60
+    if ss < 10 { "0${m}:0${ss}" } else { "0${m}:${ss}" }
+}
+
+// ------------------------------------------------------------------ nodes ---
+fn full_rect(col: bframes.color.Color) -> bframes.scene.Node {
+    bframes.scene.rect(0.0, 0.0, W, H, col)
+}
+
+fn glow(cx: f64, cy: f64, r: f64, from: bframes.color.Color, to: bframes.color.Color) -> bframes.scene.Node {
+    let paint = bframes.canvas.Paint.Radial(bframes.canvas.RadialGrad { cx: 0.0, cy: 0.0, r: r, from: from, to: to })
+    let n = bframes.scene.circle(cx, cy, r, from).fill(paint)
+    n.at(bframes.geom.translate(cx, cy))
+}
+
+fn box(x: f64, y: f64, w: f64, h: f64, rx: f64, fill: bframes.color.Color, edge: bframes.color.Color, sw: f64) -> bframes.scene.Node {
+    let n = bframes.scene.round_rect(x, y, w, h, rx, fill)
+    if sw > 0.0 { n.stroke(sw, edge) } else { n }
+}
+
+fn pill(x: f64, y: f64, w: f64, h: f64, fill: bframes.color.Color, edge: bframes.color.Color, sw: f64) -> bframes.scene.Node {
+    box(x, y, w, h, h * 0.5, fill, edge, sw)
+}
+
+fn txt(x: f64, y: f64, s: str, font: u64, size: f64, col: bframes.color.Color, align: bframes.geom.Align, tr: f64, a: f64) -> bframes.scene.Node {
+    bframes.scene.text(x, y, s, size, col).with_font(font).aligned(align).tracked(tr).opacity(a)
+}
+
+fn caps(x: f64, y: f64, s: str, size: f64, col: bframes.color.Color, align: bframes.geom.Align, track_em: f64, a: f64) -> bframes.scene.Node {
+    txt(x, y, s, F_COND, size, col, align, track_em * size, a)
+}
+
+fn anton(x: f64, y: f64, s: str, size: f64, col: bframes.color.Color, align: bframes.geom.Align, a: f64) -> bframes.scene.Node {
+    txt(x, y, s, F_ANTON, size, col, align, 0.0 - 0.02 * size, a)
+}
+
+fn mono(x: f64, y: f64, s: str, size: f64, col: bframes.color.Color, a: f64) -> bframes.scene.Node {
+    txt(x, y, s, F_MONO, size, col, .Left, 0.0, a)
+}
+
+fn mono_c(x: f64, y: f64, s: str, size: f64, col: bframes.color.Color, a: f64) -> bframes.scene.Node {
+    txt(x, y, s, F_MONO, size, col, .Center, 0.0, a)
+}
+
+fn mono_r(x: f64, y: f64, s: str, size: f64, col: bframes.color.Color, a: f64) -> bframes.scene.Node {
+    txt(x, y, s, F_MONO, size, col, .Right, 0.0, a)
+}
+
+fn ital(x: f64, y: f64, s: str, size: f64, col: bframes.color.Color, align: bframes.geom.Align, a: f64) -> bframes.scene.Node {
+    txt(x, y, s, F_ITAL, size, col, align, 0.0, a)
+}
+
+fn brand(x: f64, y: f64, s: str, size: f64, col: bframes.color.Color, align: bframes.geom.Align, a: f64) -> bframes.scene.Node {
+    txt(x, y, s, F_BRAND, size, col, align, 0.0, a)
+}
+
+fn pop(move n: bframes.scene.Node, px: f64, py: f64, s: f64, dx: f64, dy: f64) -> bframes.scene.Node {
+    let t1 = bframes.geom.translate(0.0 - px, 0.0 - py)
+    let t2 = bframes.geom.scale(s, s)
+    let t3 = bframes.geom.translate(px + dx, py + dy)
+    let tr = n.transform
+    n.at(bframes.geom.then(tr, bframes.geom.then(t1, bframes.geom.then(t2, t3))))
+}
+
+fn stroke_path(cmds: Vec<bframes.scene.Cmd>, col: bframes.color.Color, w: f64) -> bframes.scene.Node {
+    let n = bframes.scene.path(cmds, col)
+    n.paint = Option.None
+    n.stroke = Option.Some(col)
+    n.stroke_width = w
+    n
+}
+
+fn check(cx: f64, cy: f64, s: f64, col: bframes.color.Color, w: f64) -> bframes.scene.Node {
+    let cmds: Vec<bframes.scene.Cmd> = []
+    cmds.push(bframes.scene.move_to(cx - 0.42 * s, cy + 0.02 * s))
+    cmds.push(bframes.scene.line_to(cx - 0.12 * s, cy + 0.32 * s))
+    cmds.push(bframes.scene.line_to(cx + 0.44 * s, cy - 0.34 * s))
+    stroke_path(cmds, col, w)
+}
+
+fn tk(x: f64, y: f64, s: str, col: bframes.color.Color, tk0: f64, t: f64, size: f64) -> bframes.scene.Node {
+    let u = tw_exc(t, tk0, tk0 + 0.24)
+    if u <= 0.001 {
+        bframes.scene.group([])
+    } else {
+        mono(x, y + 12.0 * (1.0 - u), s, size, col, u)
+    }
+}
+
+// ============================================================================
+// background: ink, drifting glows, dot grid, vignette
+// ============================================================================
+
+fn vignette_layer() -> bframes.scene.Node {
+    let paint = bframes.canvas.Paint.Radial(bframes.canvas.RadialGrad { cx: 960.0, cy: 540.0, r: 1380.0, from: col_black(0.0), to: col_black(0.74) })
+    bframes.scene.rect(0.0, 0.0, W, H, col_black(0.0)).fill(paint)
+}
+
+fn grain_layer(frame: u64, k: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    if k <= 0.001 { return bframes.scene.group(g) }
+    for i in 0..90 {
+        let x = hash01(i, frame, 1.3) * W
+        let y = hash01(i, frame, 7.7) * H
+        let a = (0.018 + 0.038 * hash01(i, frame, 9.9)) * k
+        let col = if hash01(i, frame, 5.5) > 0.5 { col_bone(a) } else { col_ember(a) }
+        g.push(bframes.scene.rect(std.f64.floor(x), std.f64.floor(y), 1.5, 1.5, col))
+    }
+    bframes.scene.group(g)
+}
+
+fn bg(t: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    g.push(full_rect(col_ink(1.0)))
+    // soft drifting colour fields
+    let x1 = 320.0 + 90.0 * std.f64.sin(t * 0.13)
+    let y1 = 180.0 + 40.0 * std.f64.cos(t * 0.11)
+    g.push(glow(x1, y1, 880.0, col_blood(0.115), col_blood(0.0)))
+    let x2 = 1600.0 - 80.0 * std.f64.sin(t * 0.10)
+    let y2 = 920.0 + 50.0 * std.f64.cos(t * 0.09)
+    g.push(glow(x2, y2, 820.0, col_cyan(0.055), col_cyan(0.0)))
+    if t >= 21.5 && t < 29.5 {
+        g.push(glow(1600.0, 560.0, 700.0, col_amber(0.045), col_amber(0.0)))
+    }
+    if t >= 43.5 && t < 49.5 {
+        g.push(glow(960.0, 520.0, 900.0, col_green(0.04), col_green(0.0)))
+    }
+    // dot grid (very quiet)
+    let i: u64 = 0
+    while i < 10 {
+        let j: u64 = 0
+        while j < 6 {
+            let gx = 120.0 + i.to_f64() * 192.0
+            let gy = 120.0 + j.to_f64() * 168.0
+            g.push(bframes.scene.rect(gx, gy, 3.0, 3.0, col_dim(0.28)))
+            j += 1
+        }
+        i += 1
+    }
+    g.push(vignette_layer())
+    bframes.scene.group(g)
+}
+
+fn section_label(t: f64) -> str {
+    if t < 4.5 { "00 / INTRO" }
+    else if t < 11.5 { "01 / WHAT IS BLOOD" }
+    else if t < 21.5 { "02 / HELLO, BLOOD" }
+    else if t < 29.5 { "03 / ERRORS AS VALUES" }
+    else if t < 36.5 { "04 / THE SIGNATURE" }
+    else if t < 43.5 { "05 / OWNERSHIP" }
+    else if t < 49.5 { "06 / RUN IT" }
+    else { "07 / YOUR TURN" }
+}
+
+fn chrome(t: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    let a = tw_exc(t, 0.9, 1.4) * (1.0 - tw_eio(t, 54.0, 54.4))
+    if a <= 0.001 { return bframes.scene.group(g) }
+    g.push(caps(96.0, 88.0, "BLOOD  /  BEGINNER GUIDE", 24.0, col_mist(1.0), .Left, 0.18, 0.95 * a))
+    g.push(caps(1824.0, 88.0, section_label(t), 24.0, col_mist(1.0), .Right, 0.18, 0.95 * a))
+    // progress bar
+    g.push(bframes.scene.line(96.0, 1032.0, 1824.0, 1032.0, 2.0, col_line(0.95 * a)))
+    let u = sat(t / DUR)
+    let xe = 96.0 + 1728.0 * u
+    if xe > 98.0 {
+        g.push(bframes.scene.line(96.0, 1032.0, xe, 1032.0, 3.0, col_blood(0.95 * a)))
+        g.push(bframes.scene.circle(xe, 1032.0, 5.0, col_blood(0.95 * a)))
+    }
+    g.push(mono(96.0, 1008.0, timecode(t), 22.0, col_mist(0.85), 0.8 * a))
+    g.push(mono_r(1824.0, 1008.0, "BLOOD 0.0.19", 22.0, col_mist(0.85), 0.8 * a))
+    bframes.scene.group(g)
+}
+
+fn add_flash(mut g: Vec<bframes.scene.Node>, t: f64, t0: f64, dur: f64, peak: f64, edge: f64, col: bframes.color.Color) {
+    if t >= t0 && t < t0 + dur {
+        let u = (t - t0) / dur
+        let a = peak * (1.0 - u) * (1.0 - u)
+        let c0 = bframes.color.with_alpha(col, a)
+        let c1 = bframes.color.with_alpha(col, a * edge)
+        let paint = bframes.canvas.Paint.Radial(bframes.canvas.RadialGrad { cx: 960.0, cy: 540.0, r: 1200.0, from: c0, to: c1 })
+        g.push(bframes.scene.rect(0.0, 0.0, W, H, c0).fill(paint))
+    }
+}
+
+// ============================================================================
+// shared chrome bits for windows
+// ============================================================================
+
+fn code_card(x: f64, y: f64, w: f64, h: f64, title: str) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    g.push(box(x, y, w, h, 26.0, col_panel(0.94), col_line(1.0), 2.0))
+    g.push(bframes.scene.circle(x + 44.0, y + 40.0, 8.0, col_blood(0.9)))
+    g.push(bframes.scene.circle(x + 70.0, y + 40.0, 8.0, col_amber(0.85)))
+    g.push(bframes.scene.circle(x + 96.0, y + 40.0, 8.0, col_green(0.85)))
+    g.push(mono(x + 132.0, y + 50.0, title, 26.0, col_mist(0.95), 1.0))
+    g.push(bframes.scene.line(x + 1.0, y + 78.0, x + w - 1.0, y + 78.0, 1.5, col_line(0.9)))
+    bframes.scene.group(g)
+}
+
+fn kicker(x: f64, y: f64, s: str, t: f64, t0: f64) -> bframes.scene.Node {
+    let u = tw_exc(t, t0, t0 + 0.35)
+    if u <= 0.001 { return bframes.scene.group([]) }
+    caps(x + (1.0 - u) * (0.0 - 24.0), y, s, 28.0, col_blood(1.0), .Left, 0.20, u)
+}
+
+fn headline(x: f64, y: f64, s: str, size: f64, t: f64, t0: f64) -> bframes.scene.Node {
+    let u = tw_expo(t, t0, t0 + 0.42)
+    if u <= 0.001 { return bframes.scene.group([]) }
+    let n = anton(x, y + 26.0 * (1.0 - u), s, size, col_bone(1.0), .Left, u)
+    n
+}
+
+// ============================================================================
+// 00 — INTRO (0.0 - 4.5)
+// ============================================================================
+
+fn scene1(t: f64, frame: u64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    // terminal line that types itself, then vanishes
+    let ca = 1.0 - tw_eio(t, 0.60, 0.80)
+    if ca > 0.001 {
+        let cmd: str = "> bframes render guide.main out/guide.mp4"
+        let n = typed_n(cmd, t, 0.06, 95.0)
+        g.push(mono(392.0, 610.0, prefix(cmd, n), 44.0, col_mist(0.95), ca))
+        let cx = 392.0 + n.to_f64() * 26.4
+        if (frame / 10) % 2 == 0 || n < cmd.len() {
+            g.push(bframes.scene.rect(cx + 5.0, 575.0, 19.0, 46.0, col_blood(0.85 * ca)))
+        }
+    }
+    let fade = tw_eio(t, 4.02, 4.46)
+    let a_title = tw_expo(t, 0.72, 0.98) * (1.0 - fade)
+    if a_title > 0.001 {
+        g.push(glow(960.0, 560.0, 800.0 + 50.0 * std.f64.sin(t * 1.6), col_blood(0.20 * a_title), col_oxa(0.0)))
+        let u = tw_expo(t, 0.72, 1.30)
+        let sc = 1.0 + 0.20 * (1.0 - u)
+        let n = anton(960.0, 650.0, "BLOOD", 430.0, col_bone(1.0), .Center, a_title)
+        g.push(pop(n, 960.0, 560.0, sc * (1.0 + 0.02 * fade), 0.0, 0.0))
+        let hw = 640.0 * tw_expo(t, 0.95, 1.45)
+        if hw > 1.0 {
+            g.push(bframes.scene.line(960.0 - hw, 712.0, 960.0 + hw, 712.0, 6.0, col_blood(0.95 * a_title)))
+        }
+        let la = tw_expo(t, 1.25, 1.55) * (1.0 - fade)
+        if la > 0.001 {
+            g.push(caps(960.0, 792.0, "A BEGINNER'S GUIDE", 44.0, col_bone(1.0), .Center, 0.24, la))
+            g.push(caps(960.0, 850.0, "IN 54 SECONDS  ·  FROM ZERO TO RUNNING", 26.0, col_mist(1.0), .Center, 0.20, 0.85 * la))
+        }
+        // registration ticks around the title
+        let tk_a = 0.55 * a_title * tw_exc(t, 0.9, 1.3)
+        if tk_a > 0.001 {
+            let l: f64 = 26.0
+            g.push(bframes.scene.line(470.0, 330.0, 470.0 + l, 330.0, 2.0, col_dim(tk_a)))
+            g.push(bframes.scene.line(470.0, 330.0, 470.0, 330.0 + l, 2.0, col_dim(tk_a)))
+            g.push(bframes.scene.line(1450.0, 330.0, 1450.0 - l, 330.0, 2.0, col_dim(tk_a)))
+            g.push(bframes.scene.line(1450.0, 330.0, 1450.0, 330.0 + l, 2.0, col_dim(tk_a)))
+            g.push(bframes.scene.line(470.0, 756.0, 470.0 + l, 756.0, 2.0, col_dim(tk_a)))
+            g.push(bframes.scene.line(470.0, 756.0, 470.0, 756.0 - l, 2.0, col_dim(tk_a)))
+            g.push(bframes.scene.line(1450.0, 756.0, 1450.0 - l, 756.0, 2.0, col_dim(tk_a)))
+            g.push(bframes.scene.line(1450.0, 756.0, 1450.0, 756.0 - l, 2.0, col_dim(tk_a)))
+        }
+    }
+    bframes.scene.group(g)
+}
+
+// ============================================================================
+// 01 — WHAT IS BLOOD (4.5 - 11.5)
+// ============================================================================
+
+fn feature_row(t: f64, t0: f64, y: f64, num: str, title: str, desc: str, accent: bframes.color.Color) -> bframes.scene.Node {
+    let u = tw_expo(t, t0, t0 + 0.45)
+    if u <= 0.001 { return bframes.scene.group([]) }
+    let g: Vec<bframes.scene.Node> = []
+    let dx = (0.0 - 36.0) * (1.0 - u)
+    g.push(caps(128.0 + dx, y, num, 34.0, accent, .Left, 0.16, u))
+    g.push(anton(222.0 + dx, y, title, 92.0, col_bone(1.0), .Left, u))
+    g.push(mono(228.0 + dx, y + 54.0, desc, 32.0, col_mist(1.0), u))
+    bframes.scene.group(g)
+}
+
+fn mem_panel(t: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    let pa = tw_expo(t, 4.72, 5.12)
+    if pa <= 0.001 { return bframes.scene.group(g) }
+    let px: f64 = 1130.0
+    let py: f64 = 350.0 + 34.0 * (1.0 - pa)
+    let pw: f64 = 670.0
+    let ph: f64 = 620.0
+    g.push(box(px, py, pw, ph, 28.0, col_panel(0.92), col_line(0.95), 2.0))
+    g.push(caps(px + 42.0, py + 62.0, "MEMORY CHECK", 26.0, col_bone(1.0), .Left, 0.16, 0.95 * pa))
+    let done = tw_exc(t, 9.1, 9.6)
+    let safe_col = bframes.color.mix(col_dim(1.0), col_green(1.0), done)
+    let safe_pill = pill(px + pw - 176.0, py + 30.0, 134.0, 46.0, col_green(0.12 * pa), bframes.color.with_alpha(col_green(1.0), 0.55 * pa), 1.5)
+    g.push(safe_pill.opacity(pa))
+    g.push(caps(px + pw - 109.0, py + 62.0, "SAFE", 24.0, safe_col, .Center, 0.16, 0.95 * pa))
+    // 4 x 4 cells
+    let x0: f64 = px + (pw - 438.0) * 0.5
+    let y0: f64 = 462.0
+    let size: f64 = 96.0
+    let gap: f64 = 18.0
+    let r: u64 = 0
+    while r < 4 {
+        let c: u64 = 0
+        while c < 4 {
+            let cx = x0 + c.to_f64() * 114.0
+            let cy = y0 + r.to_f64() * 114.0
+            let tflip = 6.05 + r.to_f64() * 0.86 + c.to_f64() * 0.10
+            let u = tw_exc(t, tflip, tflip + 0.36)
+            let fillc = bframes.color.mix(col_panel2(1.0), bframes.color.rgba(110, 240, 168, 0.18), u)
+            let edgec = bframes.color.mix(col_line(1.0), col_green(0.55), u)
+            g.push(box(cx, cy, size, size, 16.0, fillc, edgec, 1.5))
+            if u > 0.05 {
+                let s = 0.6 + 0.4 * tw_eob(t, tflip, tflip + 0.36)
+                let chk = check(cx + 48.0, cy + 48.0, 42.0, col_green(u), 6.0)
+                g.push(pop(chk, cx + 48.0, cy + 48.0, s, 0.0, 0.0))
+            }
+            c += 1
+        }
+        r += 1
+    }
+    // scan line sweeping down the grid
+    let su = tw_eio(t, 5.6, 9.9)
+    if t > 5.5 && su < 0.999 {
+        let sy = 438.0 + su * 476.0
+        let sa = tw_exc(t, 5.6, 6.1) * (1.0 - tw_eic(t, 9.5, 9.9))
+        g.push(bframes.scene.rect(px + 34.0, sy - 2.0, pw - 68.0, 4.0, col_cyan(0.42 * sa)))
+        g.push(bframes.scene.rect(px + 34.0, sy - 16.0, pw - 68.0, 30.0, col_cyan(0.06 * sa)))
+    }
+    g.push(caps(px + pw * 0.5, 946.0, "CHECKED BEFORE IT RUNS", 24.0, col_mist(0.95), .Center, 0.20, pa))
+    bframes.scene.group(g)
+}
+
+fn scene2(t: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    g.push(kicker(110.0, 168.0, "THE ELEVATOR PITCH", t, 4.58))
+    g.push(headline(104.0, 306.0, "A SYSTEMS LANGUAGE", 138.0, t, 4.64))
+    g.push(feature_row(t, 6.10, 516.0, "01", "FAST", "Compiles to native code.", col_amber(1.0)))
+    g.push(feature_row(t, 7.05, 682.0, "02", "SAFE", "Memory checked at compile time.", col_green(1.0)))
+    g.push(feature_row(t, 8.25, 848.0, "03", "NO GC", "No collector. No pauses.", col_cyan(1.0)))
+    g.push(mem_panel(t))
+    let out = 1.0 - tw_eic(t, 11.18, 11.46)
+    bframes.scene.group(g).opacity(out)
+}
+
+// ============================================================================
+// 02 — HELLO, BLOOD (11.5 - 21.5)
+// ============================================================================
+
+fn scene3(t: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    g.push(kicker(110.0, 168.0, "START HERE", t, 11.55))
+    // code window
+    let cu = tw_expo(t, 11.58, 12.0)
+    if cu > 0.001 {
+        let cg: Vec<bframes.scene.Node> = []
+        cg.push(code_card(110.0, 196.0, 1140.0, 648.0, "main.blood"))
+        // gutter numbers helper geometry: font 62 line baselines 432, 550, 670
+        let aA = tw_exc(t, 11.72, 12.0) * (1.0 - tw_eic(t, 15.82, 16.08))
+        if aA > 0.001 {
+            let a: Vec<bframes.scene.Node> = []
+            // line numbers
+            a.push(mono(170.0, 432.0, "1", 30.0, col_dim(0.9), aA))
+            a.push(mono(170.0, 550.0, "2", 30.0, col_dim(0.9), aA))
+            a.push(mono(170.0, 670.0, "3", 30.0, col_dim(0.9), aA))
+            // line 1 tokens
+            a.push(tk(230.0, 432.0, "pub", col_blood(1.0), 11.84, t, 62.0))
+            a.push(tk(341.6, 432.0, " fn", col_blood(1.0), 11.96, t, 62.0))
+            a.push(tk(453.2, 432.0, " main", col_cyan(1.0), 12.08, t, 62.0))
+            a.push(tk(639.2, 432.0, "()", col_bone(1.0), 12.20, t, 62.0))
+            a.push(tk(713.6, 432.0, " -> ", col_mist(1.0), 12.32, t, 62.0))
+            a.push(tk(862.4, 432.0, "u8", col_amber(1.0), 12.44, t, 62.0))
+            a.push(tk(936.8, 432.0, " {", col_bone(1.0), 12.56, t, 62.0))
+            a.push(tk(378.8, 550.0, "0", col_amber(1.0), 12.86, t, 62.0))
+            a.push(tk(230.0, 670.0, "}", col_bone(1.0), 13.08, t, 62.0))
+            // entry point highlight
+            let hu = tw_expo(t, 13.12, 13.48)
+            if hu > 0.001 {
+                a.push(box(442.0, 376.0, 208.0, 78.0, 14.0, col_cyan(0.10 * hu), col_cyan(0.62 * hu), 2.0))
+                a.push(caps(546.0, 344.0, "ENTRY POINT", 24.0, col_cyan(1.0), .Center, 0.16, hu))
+                a.push(bframes.scene.line(546.0, 354.0, 546.0, 374.0, 2.0, col_cyan(0.6 * hu)))
+            }
+            let hu2 = tw_expo(t, 13.58, 13.94)
+            if hu2 > 0.001 {
+                a.push(box(851.0, 376.0, 102.0, 78.0, 14.0, col_amber(0.10 * hu2), col_amber(0.62 * hu2), 2.0))
+                a.push(caps(902.0, 344.0, "EXIT CODE", 24.0, col_amber(1.0), .Center, 0.16, hu2))
+                a.push(bframes.scene.line(902.0, 354.0, 902.0, 374.0, 2.0, col_amber(0.6 * hu2)))
+            }
+            cg.push(bframes.scene.group(a).opacity(aA))
+        }
+        // right column A: the big exit code 0
+        let r0 = tw_expo(t, 13.70, 14.15)
+        let oA = r0 * (1.0 - tw_eic(t, 15.82, 16.08))
+        if oA > 0.001 {
+            let r: Vec<bframes.scene.Node> = []
+            r.push(glow(1530.0, 590.0, 330.0, col_amber(0.12 * oA), col_amber(0.0)))
+            r.push(caps(1530.0, 356.0, "EVERY PROGRAM RETURNS", 26.0, col_mist(0.95), .Center, 0.20, oA))
+            let n0 = anton(1530.0, 690.0, "0", 296.0, col_amber(1.0), .Center, oA)
+            r.push(pop(n0, 1530.0, 590.0, 1.0 + 0.15 * (1.0 - r0), 0.0, 0.0))
+            r.push(caps(1530.0, 806.0, "ZERO = SUCCESS", 32.0, col_green(1.0), .Center, 0.18, oA))
+            r.push(mono_c(1530.0, 850.0, "u8: 0 - 255", 24.0, col_dim(0.95), oA))
+            cg.push(bframes.scene.group(r))
+        }
+
+        // ---- snippet B: let + types ----
+        let aB = tw_exc(t, 16.14, 16.40)
+        if aB > 0.001 {
+            let b: Vec<bframes.scene.Node> = []
+            b.push(mono(170.0, 432.0, "1", 30.0, col_dim(0.9), aB))
+            b.push(mono(170.0, 550.0, "2", 30.0, col_dim(0.9), aB))
+            b.push(mono(170.0, 670.0, "3", 30.0, col_dim(0.9), aB))
+            // line 1: let name: str = "Blood"
+            b.push(tk(230.0, 432.0, "let", col_blood(1.0), 16.20, t, 62.0))
+            b.push(tk(341.6, 432.0, " name", col_bone(1.0), 16.31, t, 62.0))
+            b.push(tk(527.6, 432.0, ": ", col_mist(1.0), 16.42, t, 62.0))
+            b.push(tk(602.4, 432.0, "str", col_cyan(1.0), 16.53, t, 62.0))
+            b.push(tk(714.0, 432.0, " = ", col_mist(1.0), 16.64, t, 62.0))
+            b.push(tk(825.6, 432.0, "\"Blood\"", col_green(1.0), 16.75, t, 62.0))
+            // line 2: let year: u64 = 2026
+            b.push(tk(230.0, 550.0, "let", col_blood(1.0), 16.95, t, 62.0))
+            b.push(tk(341.6, 550.0, " year", col_bone(1.0), 17.06, t, 62.0))
+            b.push(tk(527.6, 550.0, ": ", col_mist(1.0), 17.17, t, 62.0))
+            b.push(tk(602.4, 550.0, "u64", col_amber(1.0), 17.28, t, 62.0))
+            b.push(tk(714.0, 550.0, " = ", col_mist(1.0), 17.39, t, 62.0))
+            b.push(tk(825.6, 550.0, "2026", col_amber(1.0), 17.50, t, 62.0))
+            // line 3: let ok: bool = true
+            b.push(tk(230.0, 670.0, "let", col_blood(1.0), 17.70, t, 62.0))
+            b.push(tk(341.6, 670.0, " ok", col_bone(1.0), 17.81, t, 62.0))
+            b.push(tk(453.2, 670.0, ": ", col_mist(1.0), 17.92, t, 62.0))
+            b.push(tk(527.6, 670.0, "bool", col_green(1.0), 18.03, t, 62.0))
+            b.push(tk(676.4, 670.0, " = ", col_mist(1.0), 18.14, t, 62.0))
+            b.push(tk(788.0, 670.0, "true", col_green(1.0), 18.25, t, 62.0))
+            cg.push(bframes.scene.group(b).opacity(aB))
+        }
+        g.push(bframes.scene.group(cg).opacity(cu))
+    }
+
+    // right column B: three type cards
+    let hb = tw_exc(t, 16.45, 16.75)
+    if hb > 0.001 {
+        g.push(caps(1310.0, 292.0, "EVERY VALUE HAS A TYPE", 26.0, col_mist(0.95), .Left, 0.18, hb))
+    }
+    g.push(type_card(t, 16.85, 320.0, "str", "TEXT", "a string", col_cyan(1.0)))
+    g.push(type_card(t, 17.65, 490.0, "u64", "NUMBER", "a whole number", col_amber(1.0)))
+    g.push(type_card(t, 18.45, 660.0, "bool", "BOOLEAN", "true or false", col_green(1.0)))
+
+    let out = 1.0 - tw_eic(t, 21.18, 21.46)
+    bframes.scene.group(g).opacity(out)
+}
+
+fn type_card(t: f64, t0: f64, y: f64, name: str, label: str, sub: str, accent: bframes.color.Color) -> bframes.scene.Node {
+    let u = tw_expo(t, t0, t0 + 0.40)
+    if u <= 0.001 { return bframes.scene.group([]) }
+    let dx = 46.0 * (1.0 - u)
+    let g: Vec<bframes.scene.Node> = []
+    let x: f64 = 1310.0 + dx
+    g.push(box(x, y, 500.0, 150.0, 20.0, col_panel(0.90), bframes.color.with_alpha(accent, 0.45 * u), 2.0))
+    g.push(bframes.scene.round_rect(x + 1.0, y + 26.0, 6.0, 98.0, 3.0, bframes.color.with_alpha(accent, 0.9 * u)))
+    g.push(anton(x + 42.0, y + 104.0, name, 88.0, accent, .Left, u))
+    g.push(caps(x + 470.0, y + 58.0, label, 26.0, accent, .Right, 0.16, u))
+    g.push(mono_r(x + 470.0, y + 106.0, sub, 26.0, col_mist(0.95), u))
+    bframes.scene.group(g)
+}
+
+// ============================================================================
+// 03 — ERRORS ARE VALUES (21.5 - 29.5)
+// ============================================================================
+
+fn err_card_a(t: f64) -> bframes.scene.Node {
+    let aA = tw_exc(t, 21.78, 22.05) * (1.0 - tw_eic(t, 24.92, 25.16))
+    let g: Vec<bframes.scene.Node> = []
+    if aA <= 0.001 { return bframes.scene.group(g) }
+    let c: Vec<bframes.scene.Node> = []
+    c.push(mono(164.0, 560.0, "1", 28.0, col_dim(0.9), aA))
+    c.push(mono(164.0, 690.0, "2", 28.0, col_dim(0.9), aA))
+    // line 1
+    c.push(tk(210.0, 560.0, "let", col_blood(1.0), 21.85, t, 44.0))
+    c.push(tk(289.2, 560.0, " text", col_bone(1.0), 21.97, t, 44.0))
+    c.push(tk(421.2, 560.0, " = ", col_mist(1.0), 22.09, t, 44.0))
+    // line 2
+    c.push(tk(315.6, 690.0, "std.sys.Fs.read_text", col_cyan(1.0), 22.30, t, 44.0))
+    c.push(tk(843.6, 690.0, "(\"hello.txt\")", col_bone(1.0), 22.55, t, 44.0))
+    c.push(tk(1186.8, 690.0, "?", col_amber(1.0), 22.80, t, 44.0))
+    // highlight around ?
+    let hu = tw_expo(t, 22.95, 23.3)
+    if hu > 0.001 {
+        let pulse = 0.55 + 0.15 * std.f64.sin((t - 22.95) * 4.0)
+        c.push(box(1181.0, 644.0, 44.0, 66.0, 12.0, col_amber(0.14 * hu), col_amber(pulse * hu), 2.5))
+    }
+    g.push(bframes.scene.group(c).opacity(aA))
+    return bframes.scene.group(g)
+}
+
+fn scene4(t: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    g.push(kicker(110.0, 168.0, "WHAT HAPPENS WHEN IT FAILS", t, 21.56))
+    g.push(headline(104.0, 288.0, "NO EXCEPTIONS.", 104.0, t, 21.62))
+    let cu = tw_expo(t, 21.72, 22.1)
+    if cu > 0.001 {
+        g.push(bframes.scene.group([code_card(90.0, 330.0, 1260.0, 520.0, "main.blood")]).opacity(cu))
+    }
+    if t < 25.2 {
+        g.push(err_card_a(t))
+    }
+    // ---- part B: catch ----
+    if t > 25.05 {
+        let aB = tw_exc(t, 25.12, 25.40)
+        let b: Vec<bframes.scene.Node> = []
+        b.push(mono(164.0, 480.0, "1", 28.0, col_dim(0.9), aB))
+        b.push(mono(164.0, 580.0, "2", 28.0, col_dim(0.9), aB))
+        b.push(mono(164.0, 680.0, "3", 28.0, col_dim(0.9), aB))
+        b.push(mono(164.0, 770.0, "4", 28.0, col_dim(0.9), aB))
+        // try { load()? }
+        b.push(tk(210.0, 480.0, "try", col_blood(1.0), 25.20, t, 42.0))
+        b.push(tk(285.6, 480.0, " { ", col_mist(1.0), 25.30, t, 42.0))
+        b.push(tk(361.2, 480.0, "load", col_cyan(1.0), 25.40, t, 42.0))
+        b.push(tk(462.0, 480.0, "()", col_bone(1.0), 25.50, t, 42.0))
+        b.push(tk(512.4, 480.0, "?", col_amber(1.0), 25.60, t, 42.0))
+        b.push(tk(537.6, 480.0, " }", col_mist(1.0), 25.70, t, 42.0))
+        // catch {
+        b.push(tk(210.0, 580.0, "catch", col_blood(1.0), 25.95, t, 42.0))
+        b.push(tk(336.0, 580.0, " {", col_bone(1.0), 26.05, t, 42.0))
+        // std.sys.IoError { .. } => "default"
+        b.push(tk(310.8, 680.0, "std.sys.IoError", col_amber(1.0), 26.15, t, 42.0))
+        b.push(tk(688.8, 680.0, " { .. }", col_mist(1.0), 26.30, t, 42.0))
+        b.push(tk(865.2, 680.0, " => ", col_mist(1.0), 26.40, t, 42.0))
+        b.push(tk(966.0, 680.0, "\"default\"", col_green(1.0), 26.55, t, 42.0))
+        b.push(tk(210.0, 770.0, "}", col_bone(1.0), 26.75, t, 42.0))
+        g.push(bframes.scene.group(b).opacity(aB))
+
+        // right column B: CATCH
+        let rc = tw_expo(t, 25.75, 26.15)
+        if rc > 0.001 {
+            let r: Vec<bframes.scene.Node> = []
+            r.push(glow(1600.0, 560.0, 300.0, col_green(0.10 * rc), col_green(0.0)))
+            let n = anton(1600.0, 600.0, "CATCH", 128.0, col_green(1.0), .Center, rc)
+            r.push(pop(n, 1600.0, 560.0, 1.0 + 0.12 * (1.0 - rc), 0.0, 0.0))
+            r.push(caps(1600.0, 672.0, "HANDLE IT", 30.0, col_green(0.95), .Center, 0.22, rc))
+            r.push(check(1600.0, 742.0, 52.0, col_green(rc), 7.0))
+            g.push(bframes.scene.group(r))
+        }
+    }
+    // right column A: giant ? + IoError pill
+    let aA = tw_expo(t, 22.6, 23.0) * (1.0 - tw_eic(t, 24.92, 25.16))
+    if aA > 0.001 {
+        let r: Vec<bframes.scene.Node> = []
+        r.push(glow(1600.0, 590.0, 320.0, col_amber(0.08 * aA), col_amber(0.0)))
+        let n = anton(1600.0, 650.0, "?", 336.0, col_amber(1.0), .Center, aA)
+        r.push(pop(n, 1600.0, 590.0, 1.0 + 0.10 * (1.0 - tw_expo(t, 22.6, 23.0)), 0.0, 0.0))
+        r.push(caps(1600.0, 768.0, "PASS IT UP", 32.0, col_amber(0.95), .Center, 0.22, aA))
+        let pe = tw_expo(t, 23.35, 23.7) * aA
+        if pe > 0.001 {
+            let bob = 6.0 * std.f64.sin((t - 23.35) * 3.0)
+            r.push(pill(1470.0, 262.0 + bob, 260.0, 62.0, col_blood(0.14 * pe), col_blood(0.75 * pe), 2.0))
+            r.push(mono_c(1600.0, 302.0 + bob, "IoError", 32.0, col_blood(1.0), pe))
+        }
+        g.push(bframes.scene.group(r))
+    }
+    let out = 1.0 - tw_eic(t, 29.18, 29.46)
+    bframes.scene.group(g).opacity(out)
+}
+
+// ============================================================================
+// 04 — THE SIGNATURE (29.5 - 36.5)
+// ============================================================================
+
+fn scene5(t: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    g.push(kicker(110.0, 168.0, "FUNCTIONS TELL YOU THE TRUTH", t, 29.56))
+    g.push(headline(104.0, 286.0, "READ THE SIGNATURE.", 104.0, t, 29.62))
+    let cu = tw_expo(t, 29.72, 30.1)
+    if cu > 0.001 {
+        let cg: Vec<bframes.scene.Node> = []
+        cg.push(code_card(200.0, 346.0, 1520.0, 474.0, "main.blood"))
+        // fn run()
+        cg.push(tk(300.0, 476.0, "fn", col_blood(1.0), 29.90, t, 54.0))
+        cg.push(tk(364.8, 476.0, " run", col_cyan(1.0), 30.02, t, 54.0))
+        cg.push(tk(494.4, 476.0, "()", col_bone(1.0), 30.14, t, 54.0))
+        // needs line
+        cg.push(tk(429.6, 596.0, "needs", col_amber(1.0), 30.50, t, 54.0))
+        cg.push(tk(591.6, 596.0, " { ", col_mist(1.0), 30.68, t, 54.0))
+        cg.push(tk(688.8, 596.0, "std.sys.Fs", col_cyan(1.0), 30.86, t, 54.0))
+        cg.push(tk(1012.8, 596.0, " }", col_mist(1.0), 31.04, t, 54.0))
+        // fails line
+        cg.push(tk(429.6, 716.0, "fails", col_blood(1.0), 31.55, t, 54.0))
+        cg.push(tk(591.6, 716.0, " { ", col_mist(1.0), 31.73, t, 54.0))
+        cg.push(tk(688.8, 716.0, "std.sys.IoError", col_amber(1.0), 31.91, t, 54.0))
+        cg.push(tk(1174.8, 716.0, " }", col_mist(1.0), 32.09, t, 54.0))
+        // highlight pills behind needs / fails
+        let h1 = tw_expo(t, 30.6, 30.95)
+        if h1 > 0.001 {
+            cg.push(box(416.0, 540.0, 190.0, 74.0, 12.0, col_amber(0.09 * h1), col_amber(0.45 * h1), 2.0))
+        }
+        let h2 = tw_expo(t, 31.65, 32.0)
+        if h2 > 0.001 {
+            cg.push(box(416.0, 660.0, 190.0, 74.0, 12.0, col_blood(0.10 * h2), col_blood(0.50 * h2), 2.0))
+        }
+        // right-hand annotations inside the card
+        let la = tw_expo(t, 31.15, 31.5)
+        if la > 0.001 {
+            cg.push(caps(1660.0, 604.0, "WHAT IT CAN USE", 26.0, col_cyan(0.95), .Right, 0.16, la))
+        }
+        let lb = tw_expo(t, 32.15, 32.5)
+        if lb > 0.001 {
+            cg.push(caps(1660.0, 724.0, "HOW IT CAN FAIL", 26.0, col_blood(0.95), .Right, 0.16, lb))
+        }
+        g.push(bframes.scene.group(cg).opacity(cu))
+    }
+    // bottom takeaway
+    let ca = tw_expo(t, 33.0, 33.4)
+    if ca > 0.001 {
+        g.push(caps(960.0, 894.0 + 14.0 * (1.0 - ca), "NO HIDDEN DEPENDENCIES.  NO SURPRISE FAILURES.", 36.0, col_bone(1.0), .Center, 0.16, ca))
+        g.push(bframes.scene.line(960.0 - 566.0 * ca, 920.0, 960.0 + 566.0 * ca, 920.0, 2.0, col_blood(0.55 * ca)))
+    }
+    let out = 1.0 - tw_eic(t, 36.18, 36.46)
+    bframes.scene.group(g).opacity(out)
+}
+
+// ============================================================================
+// 05 — OWNERSHIP (36.5 - 43.5)
+// ============================================================================
+
+fn own_card(t: f64, idx: u64, x: f64, label: str, code: str, word: str, note: str, accent: bframes.color.Color) -> bframes.scene.Node {
+    let t_in = 36.55 + idx.to_f64() * 0.11
+    let u = tw_expo(t, t_in, t_in + 0.42)
+    if u <= 0.001 { return bframes.scene.group([]) }
+    let t0 = 36.78 + idx.to_f64() * 1.70
+    let act = tw_exc(t, t0, t0 + 0.30) * (1.0 - tw_eio(t, t0 + 1.55, t0 + 1.95))
+    let dim = if idx == 2 { 0.0 } else { 1.0 - act }
+    let a = u * (1.0 - 0.34 * dim)
+    let dy = 34.0 * (1.0 - u)
+    let y: f64 = 360.0 + dy
+    let g: Vec<bframes.scene.Node> = []
+    g.push(box(x, y, 520.0, 360.0, 24.0, col_panel(0.92), bframes.color.with_alpha(accent, mixf(0.28, 0.95, act)), mixf(2.0, 3.0, act)))
+    g.push(caps(x + 40.0, y + 58.0, label, 28.0, accent, .Left, 0.14, 0.95))
+    g.push(mono(x + 40.0, y + 122.0, code, 32.0, col_bone(1.0), 0.95))
+    g.push(anton(x + 40.0, y + 232.0, word, 86.0, accent, .Left, 1.0))
+    g.push(mono(x + 40.0, y + 288.0, note, 26.0, col_mist(0.95), 0.95))
+    bframes.scene.group(g).opacity(a)
+}
+
+fn scene6(t: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    g.push(kicker(110.0, 168.0, "OWNERSHIP IN THREE WORDS", t, 36.56))
+    g.push(headline(104.0, 286.0, "BORROW. CHANGE. MOVE.", 112.0, t, 36.62))
+    g.push(own_card(t, 0, 120.0, "01 · BORROW", "fn read(d: Data)", "BORROW", "Read it. Keep it.", col_cyan(1.0)))
+    g.push(own_card(t, 1, 700.0, "02 · CHANGE", "fn edit(mut d: Data)", "MUTATE", "mut = exclusive access.", col_amber(1.0)))
+    g.push(own_card(t, 2, 1280.0, "03 · MOVE", "fn keep(move d: Data)", "OWN", "Ownership transfers.", col_green(1.0)))
+    // data chip track
+    let ta = tw_exc(t, 36.7, 37.0)
+    if ta > 0.001 {
+        g.push(bframes.scene.line(140.0, 838.0, 1780.0, 838.0, 2.0, col_line(0.9 * ta)))
+        g.push(bframes.scene.circle(380.0, 838.0, 9.0, col_cyan(0.85 * ta)))
+        g.push(bframes.scene.circle(960.0, 838.0, 9.0, col_amber(0.85 * ta)))
+        g.push(bframes.scene.circle(1540.0, 838.0, 9.0, col_green(0.85 * ta)))
+        let u1 = tw_eio(t, 38.35, 38.95)
+        let u2 = tw_eio(t, 40.05, 40.65)
+        let cx = 380.0 + 580.0 * u1 + 580.0 * u2
+        let cc = bframes.color.mix(col_cyan(1.0), bframes.color.mix(col_amber(1.0), col_green(1.0), u2), u1)
+        let lift = 0.0 - 10.0 * std.f64.sin(sat(u1 * 2.0) * 3.14159) - 10.0 * std.f64.sin(sat(u2 * 2.0) * 3.14159)
+        let cg: Vec<bframes.scene.Node> = []
+        let chip_fill = bframes.color.mix(col_panel2(1.0), bframes.color.with_alpha(cc, 1.0), 0.22)
+        cg.push(box(cx - 96.0, 796.0 + lift, 192.0, 84.0, 18.0, bframes.color.with_alpha(chip_fill, 0.97 * ta), bframes.color.with_alpha(cc, 0.90 * ta), 2.5))
+        cg.push(mono_c(cx, 850.0 + lift, "Data", 36.0, col_bone(1.0), ta))
+        g.push(bframes.scene.group(cg))
+        let oa = tw_eob(t, 40.55, 40.95)
+        if oa > 0.001 {
+            g.push(check(1690.0, 836.0, 46.0, col_green(0.95 * ta), 7.0).opacity(oa))
+            g.push(caps(1732.0, 846.0, "OWNED", 22.0, col_green(0.95), .Left, 0.14, oa * ta).opacity(oa))
+        }
+    }
+    let out = 1.0 - tw_eic(t, 43.18, 43.46)
+    bframes.scene.group(g).opacity(out)
+}
+
+// ============================================================================
+// 06 — RUN IT (43.5 - 49.5)
+// ============================================================================
+
+fn scene7(t: f64, frame: u64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    g.push(kicker(220.0, 168.0, "FOUR LINES TO RUNNING", t, 43.56))
+    let cu = tw_expo(t, 43.62, 44.0)
+    if cu <= 0.001 { return bframes.scene.group(g) }
+    let cg: Vec<bframes.scene.Node> = []
+    cg.push(code_card(220.0, 208.0, 1480.0, 638.0, "terminal — app"))
+    let y0: f64 = 380.0
+    let pitch: f64 = 100.0
+    let c1: str = "blood new app"
+    let c2: str = "cd app"
+    let c3: str = "blood test"
+    let c4: str = "blood run"
+    let n1 = typed_n(c1, t, 43.98, 30.0)
+    let n2 = typed_n(c2, t, 45.12, 30.0)
+    let n3 = typed_n(c3, t, 45.72, 30.0)
+    let n4 = typed_n(c4, t, 46.58, 30.0)
+    // chevrons + typed commands
+    cg.push(mono(292.0, y0, ">", 46.0, col_blood(0.95), tw_exc(t, 43.85, 44.0)))
+    cg.push(mono(292.0, y0 + pitch, ">", 46.0, col_blood(0.95), tw_exc(t, 45.02, 45.15)))
+    cg.push(mono(292.0, y0 + pitch * 2.0, ">", 46.0, col_blood(0.95), tw_exc(t, 45.62, 45.75)))
+    cg.push(mono(292.0, y0 + pitch * 3.0, ">", 46.0, col_blood(0.95), tw_exc(t, 46.48, 46.61)))
+    cg.push(mono(347.2, y0, prefix(c1, n1), 46.0, col_bone(1.0), 1.0))
+    cg.push(mono(347.2, y0 + pitch, prefix(c2, n2), 46.0, col_bone(1.0), 1.0))
+    cg.push(mono(347.2, y0 + pitch * 2.0, prefix(c3, n3), 46.0, col_bone(1.0), 1.0))
+    cg.push(mono(347.2, y0 + pitch * 3.0, prefix(c4, n4), 46.0, col_bone(1.0), 1.0))
+    // output column
+    let o1 = tw_expo(t, 44.62, 44.85)
+    if o1 > 0.001 {
+        cg.push(mono(950.0, y0, "ok: created app/", 40.0, col_green(1.0), o1))
+    }
+    let o3 = tw_expo(t, 46.18, 46.42)
+    if o3 > 0.001 {
+        cg.push(mono(950.0, y0 + pitch * 2.0, "ok: tests passed", 40.0, col_green(1.0), o3))
+    }
+    let o4 = tw_expo(t, 47.05, 47.30)
+    if o4 > 0.001 {
+        cg.push(mono(950.0, y0 + pitch * 3.0, "ok: built app.main", 40.0, col_green(1.0), o4))
+    }
+    // typing cursor on the active line
+    let blink = (frame / 16) % 2 == 0
+    if t >= 43.9 && t < 48.2 {
+        let line: u64 = if t < 45.08 { 0 } else if t < 45.68 { 1 } else if t < 46.54 { 2 } else { 3 }
+        let nn: u64 = if line == 0 { n1 } else if line == 1 { n2 } else if line == 2 { n3 } else { n4 }
+        let typing = line == 0 && n1 < c1.len() || line == 1 && n2 < c2.len() || line == 2 && n3 < c3.len() || line == 3 && n4 < c4.len()
+        if blink || typing {
+            let cxp = 347.2 + nn.to_f64() * 27.6 + 4.0
+            let cyp = y0 + line.to_f64() * pitch - 40.0
+            cg.push(bframes.scene.rect(cxp, cyp, 18.0, 46.0, col_blood(0.85)))
+        }
+    }
+    g.push(bframes.scene.group(cg).opacity(cu))
+    // bottom payoff
+    let pa = tw_expo(t, 47.45, 47.85)
+    if pa > 0.001 {
+        g.push(check(488.0, 930.0, 44.0, col_green(0.95 * pa), 7.0))
+        g.push(caps(978.0, 944.0, "ONE TOOLCHAIN. ONE COMMAND LINE.", 40.0, col_bone(1.0), .Center, 0.18, pa))
+    }
+    let out = 1.0 - tw_eic(t, 49.18, 49.46)
+    bframes.scene.group(g).opacity(out)
+}
+
+// ============================================================================
+// 07 — YOUR TURN (49.5 - 54.5)
+// ============================================================================
+
+fn scene8(t: f64, frame: u64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    let u = tw_expo(t, 49.62, 50.08)
+    if u > 0.001 {
+        g.push(glow(960.0, 470.0, 760.0, col_blood(0.16 * u), col_oxa(0.0)))
+        let n = anton(960.0, 470.0, "THAT'S BLOOD.", 196.0, col_bone(1.0), .Center, u)
+        g.push(pop(n, 960.0, 420.0, 1.0 + 0.10 * (1.0 - u), 0.0, 0.0))
+    }
+    // code pill
+    let pu = tw_expo(t, 49.98, 50.38)
+    if pu > 0.001 {
+        g.push(box(650.0, 546.0, 620.0, 114.0, 28.0, col_panel(0.95), col_blood(0.55 * pu), 2.5).opacity(pu))
+        g.push(mono_c(960.0, 618.0, "blood new app", 50.0, col_bone(1.0), pu))
+        if (frame / 16) % 2 == 0 {
+            g.push(bframes.scene.rect(1176.0, 580.0, 16.0, 46.0, col_blood(0.85 * pu)))
+        }
+    }
+    let u1 = tw_expo(t, 50.52, 50.9)
+    if u1 > 0.001 {
+        g.push(brand(960.0, 764.0, "github.com/anomalyco/blood", 38.0, col_bone(1.0), .Center, u1))
+    }
+    let u2 = tw_expo(t, 50.82, 51.2)
+    if u2 > 0.001 {
+        g.push(mono_c(960.0, 824.0, "guide + film: github.com/DECRUX9812/bframes", 28.0, col_mist(0.95), u2))
+    }
+    let u3 = tw_expo(t, 51.35, 51.75)
+    if u3 > 0.001 {
+        g.push(ital(960.0, 930.0 + 12.0 * (1.0 - u3), "Make something that bleeds.", 44.0, col_bone(0.92), .Center, u3))
+    }
+    bframes.scene.group(g)
+}
+
+// ============================================================================
+// draw: one frame
+// ============================================================================
+
+fn draw(f: bframes.anim.Frame) -> bframes.scene.Node {
+    let t = f.seconds()
+    let idx = f.index
+    let layers: Vec<bframes.scene.Node> = []
+    layers.push(bg(t))
+    if t < 4.5 {
+        layers.push(scene1(t, idx))
+    } else if t < 11.5 {
+        layers.push(scene2(t))
+    } else if t < 21.5 {
+        layers.push(scene3(t))
+    } else if t < 29.5 {
+        layers.push(scene4(t))
+    } else if t < 36.5 {
+        layers.push(scene5(t))
+    } else if t < 43.5 {
+        layers.push(scene6(t))
+    } else if t < 49.5 {
+        layers.push(scene7(t, idx))
+    } else {
+        layers.push(scene8(t, idx))
+    }
+    layers.push(chrome(t))
+    layers.push(grain_layer(idx, 1.0))
+    // cut flashes (subtle, synced to the 0.5 s beat grid)
+    add_flash(mut layers, t, 4.5, 0.22, 0.30, 0.12, col_blood(1.0))
+    add_flash(mut layers, t, 11.5, 0.20, 0.20, 0.10, col_bone(1.0))
+    add_flash(mut layers, t, 21.5, 0.22, 0.26, 0.12, col_blood(1.0))
+    add_flash(mut layers, t, 29.5, 0.18, 0.16, 0.10, col_bone(1.0))
+    add_flash(mut layers, t, 36.5, 0.20, 0.18, 0.10, col_bone(1.0))
+    add_flash(mut layers, t, 43.5, 0.20, 0.18, 0.10, col_green(1.0))
+    add_flash(mut layers, t, 49.5, 0.24, 0.28, 0.12, col_blood(1.0))
+    // final fade to black
+    let fo = tw_eio(t, 54.04, 54.44)
+    if fo > 0.001 {
+        layers.push(full_rect(col_black(fo)))
+    }
+    bframes.scene.group(layers)
+}
+
+fn spec() -> bframes.video.Spec {
+    bframes.video.spec(1920, 1080, 60, 3270)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            bframes.video.run_cli(spec(), ["assets/fonts/anton.bfont", "assets/fonts/openmono-brand.bfont", "assets/fonts/openmono-cond.bfont", "assets/fonts/openmono-kinky.bfont", "assets/fonts/openmono-kinky-italic.bfont"], draw, "guide")?
+            0
+        } catch {
+            std.sys.IoError { .. } => 1
+        }
+    }
+}

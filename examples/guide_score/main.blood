@@ -1,0 +1,646 @@
+namespace guide_score
+
+// ============================================================================
+// guide_score — the original score for "Blood in 54 seconds" (beginner guide)
+// ============================================================================
+//
+// 54.5 s, 48 kHz stereo, D minor, 120 BPM (beat = 0.5 s, 109 beats). Every sound
+// is synthesised by bframes.audio; no samples, no python, no external tools.
+// Voice stems in assets/voice_guide/ (manifest.txt: name start_s dur_s) are
+// auto-detected, mixed and used to duck the music under the narrator.
+//
+// Section cues (same cuts as examples/guide/main.blood):
+//   0.0  intro/hook      (pad, sub, pulse, riser -> hit at 4.5)
+//   4.5  what is Blood   (full groove, Dm / Bb)
+//   11.5 hello, Blood    (F / C / Dm / Bb / F, arps)
+//   21.5 errors          (Dm / Bb / F / C, bigger groove)
+//   29.5 the signature   (Dm / Bb / F, lighter break, riser)
+//   36.5 ownership       (Dm / Bb / F, build, snare roll)
+//   43.5 run it          (Dm / Bb / C, peak groove)
+//   49.5 end card        (F -> Dm resolve, bell + boom, fade 53.4 -> 54.4)
+//
+// BUILD / RUN (from the repo root ~/Code/bframes)
+//   ~/.local/bin/bloodw build -o build/guide_score guide_score.main
+//   ./build/guide_score      -> out/guide_score.wav + out/guide_audio.wav
+// ============================================================================
+
+const RATE: u64 = 48000
+const DUR: f64 = 54.5
+const BEAT: f64 = 0.5
+const VOICE_GAIN: f64 = 2.15
+const WHISPER_GAIN: f64 = 0.34
+const DUCK_BED: f64 = 0.62
+const DUCK_OTHER: f64 = 0.36
+const DUCK_ATTACK: f64 = 0.045
+const DUCK_RELEASE: f64 = 0.35
+
+priv fn bt(k: u64) -> f64 { BEAT * k.to_f64() }
+priv fn hz(midi: i64) -> f64 { bframes.audio.midi_hz(midi) }
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn abs_f(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+
+priv fn mix_frames(m: bframes.audio.Mix) -> u64 {
+    min_u64(min_u64(m.len, m.l.len()), m.r.len())
+}
+
+priv fn add_mix(mut dst: bframes.audio.Mix, src: bframes.audio.Mix) {
+    let n = min_u64(mix_frames(dst), mix_frames(src))
+    let dl = dst.l.items.slice_mut(0, n)
+    let dr = dst.r.items.slice_mut(0, n)
+    for i in 0..n {
+        dl[i] += src.l[i]
+        dr[i] += src.r[i]
+    }
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+priv fn f2(x: f64) -> str {
+    let neg = x < 0.0
+    let ax = if neg { 0.0 - x } else { x }
+    let cents = (ax * 100.0 + 0.5).to_i64()
+    let s = if neg { "-" } else { "" }
+    "${s}${cents / 100}.${pad2(cents % 100)}"
+}
+
+priv fn db_str(x: f64) -> str {
+    if !(x > 1.0e-9) { return "-inf" }
+    f2(20.0 * std.f64.log10(x))
+}
+
+priv fn is_fin(x: f64) -> bool { x == x && x <= 1.0e300 && x >= 0.0 - 1.0e300 }
+
+// ----------------------------------------------------------------------------
+// pads (6-note voicings, warm, >= 100 Hz except the mono sub)
+// ----------------------------------------------------------------------------
+
+priv fn pad_dm(mut bed: bframes.audio.Mix, st: f64, du: f64, amp: f64, atk: f64, rel: f64) {
+    let c: [f64] = [hz(50), hz(57), hz(62), hz(65), hz(69), hz(74)]
+    bframes.audio.add_pad(mut bed, st, du, c, amp, atk, rel, 8.0)
+}
+
+priv fn pad_bb(mut bed: bframes.audio.Mix, st: f64, du: f64, amp: f64, atk: f64, rel: f64) {
+    let c: [f64] = [hz(46), hz(53), hz(58), hz(62), hz(65), hz(70)]
+    bframes.audio.add_pad(mut bed, st, du, c, amp, atk, rel, 8.0)
+}
+
+priv fn pad_f(mut bed: bframes.audio.Mix, st: f64, du: f64, amp: f64, atk: f64, rel: f64) {
+    let c: [f64] = [hz(41), hz(48), hz(53), hz(57), hz(60), hz(65)]
+    bframes.audio.add_pad(mut bed, st, du, c, amp, atk, rel, 8.0)
+}
+
+priv fn pad_c(mut bed: bframes.audio.Mix, st: f64, du: f64, amp: f64, atk: f64, rel: f64) {
+    let c: [f64] = [hz(48), hz(55), hz(60), hz(64), hz(67), hz(72)]
+    bframes.audio.add_pad(mut bed, st, du, c, amp, atk, rel, 8.0)
+}
+
+// ----------------------------------------------------------------------------
+// arps — 8th notes (0.25 s), bell timbre, alternating pan
+// ----------------------------------------------------------------------------
+
+priv fn arp_notes(mut bed: bframes.audio.Mix, st: f64, n: u64, which: u64, amp: f64) {
+    let a: [i64] = if which == 0 {
+        [74, 77, 81, 86, 81, 77, 74, 77]
+    } else if which == 1 {
+        [70, 74, 77, 82, 77, 74, 70, 74]
+    } else if which == 2 {
+        [72, 77, 81, 84, 81, 77, 72, 77]
+    } else {
+        [72, 76, 79, 84, 79, 76, 72, 76]
+    }
+    for k in 0..n {
+        let idx = k % 8
+        let pan = if k % 2 == 0 { 0.0 - 0.30 } else { 0.30 }
+        bframes.audio.add_bell(mut bed, st + k.to_f64() * 0.25, hz(a[idx]), 1.3, amp, pan)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// bass — 8th-note triangle pulses + sub sine on the 1
+// ----------------------------------------------------------------------------
+
+priv fn bass_8(mut bed: bframes.audio.Mix, st: f64, en: f64, root: i64, amp: f64) {
+    let t = st
+    let i: u64 = 0
+    while t < en - 0.001 {
+        let a = if i % 2 == 0 { amp } else { amp * 0.70 }
+        bframes.audio.add_tone(mut bed, t, 0.23, hz(root), a, bframes.audio.Wave.Triangle, 0.006, 0.12)
+        if i % 4 == 0 {
+            bframes.audio.add_tone(mut bed, t, 0.30, hz(root - 12), amp * 0.80, bframes.audio.Wave.Sine, 0.008, 0.16)
+        }
+        t = t + 0.25
+        i += 1
+    }
+}
+
+// ----------------------------------------------------------------------------
+// drums — 4-on-the-floor groove with backbeat and 8th/16th hats
+// ----------------------------------------------------------------------------
+
+priv fn groove(mut drums: bframes.audio.Mix, st: f64, en: f64, kick_amp: f64, back_amp: f64, hat_amp: f64, hat16: bool) {
+    // kicks on every beat
+    let t = st
+    let i: u64 = 0
+    while t < en - 0.001 {
+        let ka = if i % 4 == 0 { kick_amp } else { kick_amp * 0.88 }
+        bframes.audio.add_kick(mut drums, t, ka)
+        t = t + 0.5
+        i += 1
+    }
+    // backbeat: snare + clap on beats 2 and 4 (offset 0.5, every 1.0 s)
+    let b = st + 0.5
+    while b < en - 0.001 {
+        bframes.audio.add_snare(mut drums, b, back_amp * 0.70)
+        bframes.audio.add_clap(mut drums, b, back_amp)
+        b = b + 1.0
+    }
+    // hats
+    let h = st
+    let j: u64 = 0
+    let step = if hat16 { 0.125 } else { 0.25 }
+    while h < en - 0.001 {
+        let acc = if j % 4 == 2 { 1.35 } else if j % 4 == 0 { 0.85 } else { 0.60 }
+        bframes.audio.add_hat(mut drums, h, hat_amp * acc)
+        h = h + step
+        j += 1
+    }
+}
+
+// snare roll: n hits accelerating from t0 to t1
+priv fn snare_roll(mut drums: bframes.audio.Mix, t0: f64, t1: f64, n: u64, a0: f64, a1: f64) {
+    for k in 0..n {
+        let u = k.to_f64() / (n - 1).to_f64()
+        let tt = t0 + (t1 - t0) * u * u
+        let aa = a0 + (a1 - a0) * u
+        bframes.audio.add_snare(mut drums, tt, aa)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// BED bus
+// ----------------------------------------------------------------------------
+
+priv fn compose_bed(mut bed: bframes.audio.Mix) {
+    // global sub drone (D1) — carries the whole piece
+    bframes.audio.add_tone(mut bed, 0.0, 54.4, hz(26), 0.042, bframes.audio.Wave.Sine, 0.5, 2.0)
+
+    // --- 0.0 - 4.5  hook
+    bframes.audio.add_whisper(mut bed, 0.0, 4.6, 0.070, -0.55, 470.0)
+    bframes.audio.add_whisper(mut bed, 0.0, 4.6, 0.070, 0.55, 545.0)
+    pad_dm(mut bed, 0.0, 4.7, 0.300, 0.9, 1.0)
+    bframes.audio.add_riser(mut bed, 3.0, 1.5, 130.0, 560.0, 0.17)
+
+    // --- 4.5 - 11.5  what is Blood (Dm, Dm, Bb, Bb)
+    bframes.audio.add_whisper(mut bed, 4.5, 7.0, 0.075, -0.55, 520.0)
+    bframes.audio.add_whisper(mut bed, 4.5, 7.0, 0.075, 0.55, 610.0)
+    pad_dm(mut bed, 4.5, 4.0, 0.300, 0.25, 0.8)
+    pad_bb(mut bed, 8.5, 3.1, 0.300, 0.30, 0.9)
+    bass_8(mut bed, 4.5, 8.5, 38, 0.115)
+    bass_8(mut bed, 8.5, 11.5, 34, 0.115)
+    arp_notes(mut bed, 4.5, 8, 0, 0.210)
+    arp_notes(mut bed, 6.5, 8, 0, 0.200)
+    arp_notes(mut bed, 8.5, 8, 1, 0.210)
+    arp_notes(mut bed, 10.5, 4, 1, 0.210)
+
+    // --- 11.5 - 21.5  hello, Blood (F, C, Dm, Bb, F)
+    bframes.audio.add_whisper(mut bed, 12.0, 9.0, 0.075, -0.55, 560.0)
+    bframes.audio.add_whisper(mut bed, 12.0, 9.0, 0.075, 0.55, 660.0)
+    pad_f(mut bed, 11.5, 2.0, 0.300, 0.25, 0.6)
+    pad_c(mut bed, 13.5, 2.0, 0.300, 0.25, 0.6)
+    pad_dm(mut bed, 15.5, 2.0, 0.300, 0.25, 0.6)
+    pad_bb(mut bed, 17.5, 2.0, 0.300, 0.25, 0.6)
+    pad_f(mut bed, 19.5, 2.0, 0.300, 0.25, 0.7)
+    bass_8(mut bed, 11.5, 13.5, 41, 0.115)
+    bass_8(mut bed, 13.5, 15.5, 36, 0.115)
+    bass_8(mut bed, 15.5, 17.5, 38, 0.115)
+    bass_8(mut bed, 17.5, 19.5, 34, 0.115)
+    bass_8(mut bed, 19.5, 21.5, 41, 0.115)
+    arp_notes(mut bed, 11.5, 8, 2, 0.210)
+    arp_notes(mut bed, 13.5, 8, 3, 0.210)
+    arp_notes(mut bed, 15.5, 8, 0, 0.210)
+    arp_notes(mut bed, 17.5, 8, 1, 0.210)
+    arp_notes(mut bed, 19.5, 8, 2, 0.210)
+
+    // --- 21.5 - 29.5  errors are values (Dm, Bb, F, C)
+    bframes.audio.add_whisper(mut bed, 22.0, 7.0, 0.075, -0.55, 560.0)
+    bframes.audio.add_whisper(mut bed, 22.0, 7.0, 0.075, 0.55, 660.0)
+    pad_dm(mut bed, 21.5, 2.0, 0.320, 0.20, 0.6)
+    pad_bb(mut bed, 23.5, 2.0, 0.320, 0.20, 0.6)
+    pad_f(mut bed, 25.5, 2.0, 0.320, 0.20, 0.6)
+    pad_c(mut bed, 27.5, 2.0, 0.320, 0.20, 0.7)
+    bass_8(mut bed, 21.5, 23.5, 38, 0.120)
+    bass_8(mut bed, 23.5, 25.5, 34, 0.120)
+    bass_8(mut bed, 25.5, 27.5, 41, 0.120)
+    bass_8(mut bed, 27.5, 29.5, 36, 0.120)
+    arp_notes(mut bed, 21.5, 8, 0, 0.220)
+    arp_notes(mut bed, 23.5, 8, 1, 0.220)
+    arp_notes(mut bed, 25.5, 8, 2, 0.220)
+    arp_notes(mut bed, 27.5, 8, 3, 0.220)
+
+    // --- 29.5 - 36.5  the signature (Dm, Bb, F — lighter break)
+    bframes.audio.add_whisper(mut bed, 29.5, 7.0, 0.095, -0.55, 500.0)
+    bframes.audio.add_whisper(mut bed, 29.5, 7.0, 0.095, 0.55, 600.0)
+    pad_dm(mut bed, 29.5, 3.0, 0.330, 0.35, 0.8)
+    pad_bb(mut bed, 32.5, 2.0, 0.320, 0.30, 0.7)
+    pad_f(mut bed, 34.5, 2.0, 0.320, 0.30, 0.8)
+    bass_8(mut bed, 29.5, 32.5, 38, 0.095)
+    bass_8(mut bed, 32.5, 34.5, 34, 0.095)
+    bass_8(mut bed, 34.5, 36.5, 41, 0.110)
+    arp_notes(mut bed, 29.5, 8, 0, 0.180)
+    arp_notes(mut bed, 31.5, 4, 0, 0.180)
+    arp_notes(mut bed, 32.5, 8, 1, 0.180)
+    arp_notes(mut bed, 34.5, 8, 2, 0.190)
+    bframes.audio.add_riser(mut bed, 35.0, 1.5, 140.0, 620.0, 0.18)
+
+    // --- 36.5 - 43.5  ownership (Dm, Bb, F — build)
+    bframes.audio.add_whisper(mut bed, 36.5, 6.0, 0.075, -0.55, 560.0)
+    bframes.audio.add_whisper(mut bed, 36.5, 6.0, 0.075, 0.55, 660.0)
+    pad_dm(mut bed, 36.5, 2.0, 0.310, 0.25, 0.6)
+    pad_bb(mut bed, 38.5, 2.0, 0.310, 0.25, 0.6)
+    pad_f(mut bed, 40.5, 3.1, 0.320, 0.25, 0.9)
+    bass_8(mut bed, 36.5, 38.5, 38, 0.115)
+    bass_8(mut bed, 38.5, 40.5, 34, 0.115)
+    bass_8(mut bed, 40.5, 43.5, 41, 0.120)
+    arp_notes(mut bed, 36.5, 8, 0, 0.210)
+    arp_notes(mut bed, 38.5, 8, 1, 0.210)
+    arp_notes(mut bed, 40.5, 12, 2, 0.215)
+    bframes.audio.add_riser(mut bed, 41.8, 1.7, 150.0, 700.0, 0.21)
+
+    // --- 43.5 - 49.5  run it (Dm, Bb, C — peak)
+    bframes.audio.add_whisper(mut bed, 43.5, 5.8, 0.080, -0.55, 580.0)
+    bframes.audio.add_whisper(mut bed, 43.5, 5.8, 0.080, 0.55, 690.0)
+    pad_dm(mut bed, 43.5, 2.0, 0.330, 0.20, 0.6)
+    pad_bb(mut bed, 45.5, 2.0, 0.330, 0.20, 0.6)
+    pad_c(mut bed, 47.5, 2.0, 0.330, 0.20, 0.7)
+    bass_8(mut bed, 43.5, 45.5, 38, 0.125)
+    bass_8(mut bed, 45.5, 47.5, 34, 0.125)
+    bass_8(mut bed, 47.5, 49.5, 36, 0.125)
+    arp_notes(mut bed, 43.5, 8, 0, 0.225)
+    arp_notes(mut bed, 45.5, 8, 1, 0.225)
+    arp_notes(mut bed, 47.5, 8, 3, 0.225)
+    bframes.audio.add_riser(mut bed, 48.2, 1.3, 170.0, 780.0, 0.20)
+
+    // --- 49.5 - 54.5  end card (F -> Dm)
+    bframes.audio.add_whisper(mut bed, 49.5, 4.6, 0.075, -0.55, 500.0)
+    bframes.audio.add_whisper(mut bed, 49.5, 4.6, 0.075, 0.55, 600.0)
+    pad_f(mut bed, 49.5, 1.0, 0.300, 0.15, 0.5)
+    pad_dm(mut bed, 50.5, 3.9, 0.340, 0.30, 1.6)
+}
+
+// ----------------------------------------------------------------------------
+// LEAD bus — bells / chimes
+// ----------------------------------------------------------------------------
+
+priv fn compose_lead(mut lead: bframes.audio.Mix) {
+    // intro sparkling bell
+    bframes.audio.add_bell(mut lead, 1.0, hz(86), 3.2, 0.170, 0.15)
+    // scene cut chimes
+    bframes.audio.add_bell(mut lead, 4.5, hz(81), 2.4, 0.140, 0.0 - 0.18)
+    bframes.audio.add_bell(mut lead, 11.5, hz(84), 2.4, 0.160, 0.0 - 0.16)
+    bframes.audio.add_bell(mut lead, 21.5, hz(86), 2.8, 0.180, 0.16)
+    bframes.audio.add_bell(mut lead, 29.5, hz(77), 2.8, 0.140, 0.10)
+    bframes.audio.add_bell(mut lead, 36.5, hz(81), 2.6, 0.150, 0.0 - 0.12)
+    bframes.audio.add_bell(mut lead, 43.5, hz(86), 2.8, 0.180, 0.0 - 0.16)
+    bframes.audio.add_bell(mut lead, 43.64, hz(93), 2.4, 0.090, 0.30)
+    // chord-start top notes through the groove sections
+    bframes.audio.add_bell(mut lead, 13.5, hz(84), 2.0, 0.110, 0.22)
+    bframes.audio.add_bell(mut lead, 15.5, hz(86), 2.0, 0.110, 0.0 - 0.22)
+    bframes.audio.add_bell(mut lead, 17.5, hz(82), 2.0, 0.110, 0.22)
+    bframes.audio.add_bell(mut lead, 23.5, hz(82), 2.0, 0.120, 0.0 - 0.22)
+    bframes.audio.add_bell(mut lead, 25.5, hz(84), 2.0, 0.120, 0.22)
+    bframes.audio.add_bell(mut lead, 27.5, hz(84), 2.0, 0.120, 0.0 - 0.22)
+    bframes.audio.add_bell(mut lead, 38.5, hz(82), 2.0, 0.110, 0.22)
+    bframes.audio.add_bell(mut lead, 40.5, hz(84), 2.2, 0.120, 0.0 - 0.22)
+    bframes.audio.add_bell(mut lead, 45.5, hz(82), 2.0, 0.130, 0.22)
+    bframes.audio.add_bell(mut lead, 47.5, hz(84), 2.0, 0.130, 0.0 - 0.22)
+    // end card: big chime (D6 + D5), then resolve bell
+    bframes.audio.add_bell(mut lead, 49.5, hz(86), 4.2, 0.240, 0.0 - 0.18)
+    bframes.audio.add_bell(mut lead, 49.5, hz(74), 3.8, 0.150, 0.18)
+    bframes.audio.add_bell(mut lead, 49.82, hz(93), 3.6, 0.100, 0.34)
+    bframes.audio.add_bell(mut lead, 50.5, hz(81), 3.4, 0.170, 0.22)
+    bframes.audio.add_bell(mut lead, 51.5, hz(77), 3.2, 0.140, 0.0 - 0.22)
+    bframes.audio.add_bell(mut lead, 52.5, hz(86), 3.6, 0.150, 0.14)
+}
+
+// ----------------------------------------------------------------------------
+// DRUMS bus
+// ----------------------------------------------------------------------------
+
+priv fn compose_drums(mut drums: bframes.audio.Mix) {
+    // intro 0.0 - 4.5: soft pulse + heartbeat, hat 8ths from 2.0
+    bframes.audio.add_impact(mut drums, 0.0, 0.36)
+    bframes.audio.add_boom(mut drums, 0.0, 0.18)
+    bframes.audio.add_kick(mut drums, 0.0, 0.50)
+    bframes.audio.add_kick(mut drums, 1.0, 0.46)
+    bframes.audio.add_kick(mut drums, 2.0, 0.50)
+    bframes.audio.add_kick(mut drums, 3.0, 0.52)
+    bframes.audio.add_kick(mut drums, 3.5, 0.50)
+    let h: f64 = 2.0
+    let hj: u64 = 0
+    while h < 4.0 {
+        bframes.audio.add_hat(mut drums, h, if hj % 2 == 1 { 0.090 } else { 0.055 })
+        h = h + 0.25
+        hj += 1
+    }
+    // snare roll + hit into 4.5
+    snare_roll(mut drums, 4.0, 4.5, 6, 0.12, 0.32)
+    bframes.audio.add_impact(mut drums, 4.5, 0.42)
+    bframes.audio.add_crash(mut drums, 4.5, 0.18)
+
+    // 4.5 - 11.5 groove 1
+    groove(mut drums, 4.5, 11.5, 0.62, 0.32, 0.085, true)
+
+    // 11.5 - 21.5 groove 2 + builds
+    bframes.audio.add_impact(mut drums, 11.5, 0.40)
+    bframes.audio.add_crash(mut drums, 11.5, 0.16)
+    groove(mut drums, 11.5, 20.5, 0.64, 0.34, 0.090, true)
+    snare_roll(mut drums, 20.5, 21.5, 10, 0.12, 0.34)
+    bframes.audio.add_riser(mut drums, 20.6, 0.9, 200.0, 500.0, 0.10)
+
+    // 21.5 - 29.5 errors — bigger groove
+    bframes.audio.add_impact(mut drums, 21.5, 0.46)
+    bframes.audio.add_boom(mut drums, 21.5, 0.20)
+    bframes.audio.add_crash(mut drums, 21.5, 0.22)
+    groove(mut drums, 21.5, 29.5, 0.70, 0.42, 0.100, true)
+
+    // 29.5 - 36.5 the signature — light break
+    bframes.audio.add_impact(mut drums, 29.5, 0.38)
+    bframes.audio.add_crash(mut drums, 29.5, 0.14)
+    let t: f64 = 29.5
+    let i: u64 = 0
+    while t < 36.5 - 0.001 {
+        bframes.audio.add_kick(mut drums, t, if i % 4 == 0 { 0.46 } else { 0.40 })
+        t = t + 0.5
+        i += 1
+    }
+    // soft 8th hats + sparse clap on 2 and 4 in the second half
+    let hb: f64 = 29.5
+    let hb_i: u64 = 0
+    while hb < 36.5 - 0.001 {
+        bframes.audio.add_hat(mut drums, hb, if hb_i % 2 == 1 { 0.080 } else { 0.052 })
+        hb = hb + 0.25
+        hb_i += 1
+    }
+    bframes.audio.add_clap(mut drums, 33.5, 0.22)
+    bframes.audio.add_snare(mut drums, 33.5, 0.16)
+    bframes.audio.add_clap(mut drums, 34.5, 0.22)
+    bframes.audio.add_snare(mut drums, 34.5, 0.16)
+    bframes.audio.add_clap(mut drums, 35.5, 0.24)
+    bframes.audio.add_snare(mut drums, 35.5, 0.18)
+
+    // 36.5 - 43.5 ownership — build back
+    bframes.audio.add_impact(mut drums, 36.5, 0.42)
+    bframes.audio.add_crash(mut drums, 36.5, 0.18)
+    groove(mut drums, 36.5, 42.0, 0.64, 0.38, 0.092, true)
+    // last 6 16ths open up: 16th snares accelerating into 43.5
+    snare_roll(mut drums, 42.0, 43.5, 12, 0.10, 0.36)
+
+    // 43.5 - 49.5 run it — peak
+    bframes.audio.add_impact(mut drums, 43.5, 0.50)
+    bframes.audio.add_boom(mut drums, 43.5, 0.22)
+    bframes.audio.add_crash(mut drums, 43.5, 0.24)
+    groove(mut drums, 43.5, 49.0, 0.74, 0.44, 0.105, true)
+    snare_roll(mut drums, 49.0, 49.5, 5, 0.14, 0.34)
+
+    // 49.5 - 54.5 end card
+    bframes.audio.add_impact(mut drums, 49.5, 0.54)
+    bframes.audio.add_boom(mut drums, 49.5, 0.26)
+    bframes.audio.add_crash(mut drums, 49.5, 0.22)
+    bframes.audio.add_kick(mut drums, 49.5, 0.62)
+    bframes.audio.add_kick(mut drums, 50.5, 0.54)
+    bframes.audio.add_kick(mut drums, 51.5, 0.50)
+    bframes.audio.add_kick(mut drums, 52.5, 0.44)
+    // heartbeat tail
+    bframes.audio.add_heartbeat(mut drums, 50.0, 0.34)
+    bframes.audio.add_heartbeat(mut drums, 51.0, 0.30)
+    bframes.audio.add_heartbeat(mut drums, 52.0, 0.26)
+    bframes.audio.add_heartbeat(mut drums, 53.0, 0.22)
+}
+
+// ----------------------------------------------------------------------------
+// FINAL THUMP bus — added after the master fade
+// ----------------------------------------------------------------------------
+
+priv fn compose_final(mut fin: bframes.audio.Mix) {
+    bframes.audio.add_kick(mut fin, 53.35, 0.46)
+    bframes.audio.add_tone(mut fin, 53.35, 0.95, hz(26), 0.20, bframes.audio.Wave.Sine, 0.012, 0.70)
+    bframes.audio.add_tone(mut fin, 53.35, 0.60, hz(38), 0.09, bframes.audio.Wave.Triangle, 0.008, 0.36)
+}
+
+// ----------------------------------------------------------------------------
+// voice stems: manifest parsing + speech-gated ducking
+// ----------------------------------------------------------------------------
+
+struct Cue {
+    name: str
+    start: f64
+    dur: f64
+}
+
+priv fn parse_manifest(text: str) -> Vec<Cue> {
+    let out = Vec.with_capacity<Cue>(16)
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim()
+        if line.len() == 0 { continue }
+        if line.starts_with("#") { continue }
+        let toks = Vec.with_capacity<str>(4)
+        for tk in line.split(" ") {
+            if tk.len() > 0 && toks.len() < 3 { toks.push(tk.clone()) }
+        }
+        if toks.len() >= 3 {
+            let st = std.num.parse_f64(toks[1]) ?? (0.0 - 1.0)
+            let du = std.num.parse_f64(toks[2]) ?? 0.0
+            if st >= 0.0 && du > 0.0 && st < DUR {
+                out.push(Cue { name: toks[0].clone(), start: st, dur: du })
+            }
+        }
+    }
+    out
+}
+
+priv fn stem_activity(mut gate: Vec<u8>, wav: bframes.audio.WavData, start: f64, rate_f: f64) {
+    let total = gate.len()
+    if total == 0 || wav.rate == 0 || wav.len == 0 { return }
+    let wlen = min_u64(min_u64(wav.len, wav.l.len()), wav.r.len())
+    if wlen == 0 { return }
+    let hop = if wav.rate >= 1000 { wav.rate / 100 } else { 1 }
+    let win = hop * 2
+    let frames = wlen / hop
+    let thresh = 0.02
+    for j in 0..frames {
+        let a = j * hop
+        let b = min_u64(a + win, wlen)
+        let acc = 0.0
+        for i in a..b {
+            let x = 0.5 * (wav.l[i] + wav.r[i])
+            acc += x * x
+        }
+        let rms = std.f64.sqrt(acc / (b - a).to_f64())
+        if rms > thresh {
+            let tj = start + j.to_f64() * 0.01
+            let t0 = tj - 0.015
+            let t1 = tj + 0.045
+            let lo_f = if t0 < 0.0 { 0.0 } else { t0 * rate_f }
+            let hi_f = if t1 < 0.0 { 0.0 } else { t1 * rate_f }
+            let lo: u64 = if lo_f >= total.to_f64() { total } else { lo_f.to_u64() }
+            let hi: u64 = if hi_f >= total.to_f64() { total } else { hi_f.to_u64() }
+            for i in lo..hi { gate[i] = 1u8 }
+        }
+    }
+}
+
+priv fn duck_to_gate(mut m: bframes.audio.Mix, gate: [u8], depth: f64, attack: f64, release: f64) {
+    let n = min_u64(mix_frames(m), gate.len())
+    if n == 0 || m.rate == 0 || depth <= 0.0 { return }
+    let rate_f = m.rate.to_f64()
+    let atk = if attack > 0.0005 && is_fin(attack) { attack } else { 0.0005 }
+    let rel = if release > 0.0005 && is_fin(release) { release } else { 0.0005 }
+    let ca = 1.0 - std.f64.exp(0.0 - (1.0 / rate_f) / atk)
+    let cr = 1.0 - std.f64.exp(0.0 - (1.0 / rate_f) / rel)
+    let sl = m.l.items.slice_mut(0, n)
+    let sr = m.r.items.slice_mut(0, n)
+    loop (i: u64 = 0, env: f64 = 0.0) {
+        if i >= n { break }
+        let ne = if gate[i] != 0u8 { env + (1.0 - env) * ca } else { env - env * cr }
+        let g = 1.0 - depth * ne
+        sl[i] *= g
+        sr[i] *= g
+        continue(i + 1, ne)
+    }
+}
+
+priv fn automate_bed(mut m: bframes.audio.Mix) {
+    let n = mix_frames(m)
+    if n == 0 || m.rate == 0 { return }
+    let rate_f = m.rate.to_f64()
+    let ts: [f64] = [0.0, 4.4, 4.5, 11.5, 21.5, 29.5, 32.0, 36.5, 43.5, 49.5, 50.5, 54.5]
+    let gs: [f64] = [0.95, 0.95, 1.02, 1.00, 1.00, 0.88, 0.90, 0.98, 1.00, 0.96, 1.04, 1.04]
+    let last = ts.len() - 1
+    let sl = m.l.items.slice_mut(0, n)
+    let sr = m.r.items.slice_mut(0, n)
+    loop (i: u64 = 0, k: u64 = 0) {
+        if i >= n { break }
+        let t = i.to_f64() / rate_f
+        let nk = if k + 1 < last && t >= ts[k + 1] { k + 1 } else { k }
+        let t0 = ts[nk]
+        let t1 = ts[nk + 1]
+        let u0 = if t1 > t0 { (t - t0) / (t1 - t0) } else { 1.0 }
+        let u = if u0 < 0.0 { 0.0 } else if u0 > 1.0 { 1.0 } else { u0 }
+        let s = u * u * (3.0 - 2.0 * u)
+        let g = gs[nk] + (gs[nk + 1] - gs[nk]) * s
+        sl[i] *= g
+        sr[i] *= g
+        continue(i + 1, nk)
+    }
+}
+
+priv fn stat_line(label: str, m: bframes.audio.Mix) -> str {
+    "  ${label}: peak ${f2(bframes.audio.peak(m))} rms ${db_str(bframes.audio.rms(m))} dBFS"
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bed = bframes.audio.mix(DUR, RATE)
+    let lead = bframes.audio.mix(DUR, RATE)
+    let drums = bframes.audio.mix(DUR, RATE)
+    let fin = bframes.audio.mix(DUR, RATE)
+
+    compose_bed(mut bed)
+    compose_lead(mut lead)
+    compose_drums(mut drums)
+    compose_final(mut fin)
+    bframes.audio.set_gain(mut lead, 1.30)
+
+    bframes.audio.add_delay(mut bed, 0.375, 0.38, 0.20)
+    bframes.audio.add_reverb(mut bed, 0.34, 3.0)
+    bframes.audio.add_delay(mut lead, 0.25, 0.36, 0.30)
+    bframes.audio.add_reverb(mut lead, 0.52, 3.8)
+    automate_bed(mut bed)
+
+    // master fade: short in, out 53.4 -> 54.4 (the final thump lands at 53.35 after)
+    bframes.audio.apply_fade(mut bed, 0.010, 53.40, 54.40)
+    bframes.audio.apply_fade(mut lead, 0.010, 53.40, 54.40)
+    bframes.audio.apply_fade(mut drums, 0.010, 53.40, 54.40)
+
+    let inst = bframes.audio.mix(DUR, RATE)
+    add_mix(mut inst, bed)
+    add_mix(mut inst, lead)
+    add_mix(mut inst, drums)
+    add_mix(mut inst, fin)
+    bframes.audio.soft_clip(mut inst, 0.86)
+    bframes.audio.normalize(mut inst, 0.84)
+
+    try { std.sys.Fs.make_dir_all("out")? } catch { _ => () }
+    bframes.audio.write_wav(inst, "out/guide_score.wav")?
+
+    // ---- voice stems (optional, auto-detected) --------------------------------
+    let voice = bframes.audio.mix(DUR, RATE)
+    let vstarts = Vec.with_capacity<f64>(16)
+    let stem_wavs = Vec.with_capacity<bframes.audio.WavData>(16)
+    let stems: u64 = 0
+    if std.sys.Fs.exists("assets/voice_guide/manifest.txt")? {
+        let txt = std.sys.Fs.read_text("assets/voice_guide/manifest.txt") ?? ""
+        for c in parse_manifest(txt) {
+            let vpath = "assets/voice_guide/${c.name}.wav"
+            if std.sys.Fs.exists(vpath)? {
+                let w = bframes.audio.read_wav(vpath)?
+                if w.len > 0 {
+                    bframes.audio.add_wav(mut voice, w, c.start, VOICE_GAIN, 0.0)
+                    vstarts.push(c.start)
+                    stem_wavs.push(w)
+                    stems += 1
+                    let wpath = "assets/voice_guide/${c.name}_whisper.wav"
+                    if std.sys.Fs.exists(wpath)? {
+                        let wh = bframes.audio.read_wav(wpath)?
+                        if wh.len > 0 {
+                            let wpan = if stems % 2 == 1 { 0.0 - 0.40 } else { 0.40 }
+                            bframes.audio.add_wav(mut voice, wh, c.start, WHISPER_GAIN, wpan)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let inst_peak = bframes.audio.peak(inst)
+    let inst_rms = bframes.audio.rms(inst)
+    if stems > 0 {
+        let n = mix_frames(bed)
+        let gate = Vec.with_capacity<u8>(n)
+        for _ in 0..n { gate.push(0u8) }
+        let rate_f = RATE.to_f64()
+        for k in 0..stem_wavs.len() {
+            stem_activity(mut gate, stem_wavs[k], vstarts[k], rate_f)
+        }
+        let gw: [u8] = gate.view_of()
+        duck_to_gate(mut bed, gw, DUCK_BED, DUCK_ATTACK, DUCK_RELEASE)
+        duck_to_gate(mut lead, gw, DUCK_OTHER, DUCK_ATTACK, DUCK_RELEASE)
+        duck_to_gate(mut drums, gw, DUCK_OTHER, DUCK_ATTACK, DUCK_RELEASE)
+        let audio = bframes.audio.mix(DUR, RATE)
+        add_mix(mut audio, bed)
+        add_mix(mut audio, lead)
+        add_mix(mut audio, drums)
+        add_mix(mut audio, fin)
+        add_mix(mut audio, voice)
+        bframes.audio.soft_clip(mut audio, 0.90)
+        bframes.audio.normalize(mut audio, 0.56)
+        bframes.audio.write_wav(audio, "out/guide_audio.wav")?
+        let apk = bframes.audio.peak(audio)
+        let arms = bframes.audio.rms(audio)
+        std.sys.Stdio.write_out("guide_score: 54.500 s 48000 Hz stereo | score peak ${f2(inst_peak)} rms ${db_str(inst_rms)} dBFS -> out/guide_score.wav | audio peak ${f2(apk)} rms ${db_str(arms)} dBFS | stems mixed: ${stems} -> out/guide_audio.wav\n")?
+    } else {
+        bframes.audio.write_wav(inst, "out/guide_audio.wav")?
+        std.sys.Stdio.write_out("guide_score: 54.500 s 48000 Hz stereo | peak ${f2(inst_peak)} rms ${db_str(inst_rms)} dBFS | stems mixed: 0 (instrumental) -> out/guide_score.wav + out/guide_audio.wav\n")?
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run()?
+            0
+        } catch { std.sys.IoError { .. } => 1 }
+    }
+}

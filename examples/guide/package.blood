@@ -1,0 +1,6 @@
+Package {
+    name: "guide"
+    version: "0.1.0"
+    entry: "guide.main"
+    deps: [Dep { name: "bframes", source: .Path { path: "../.." } }]
+}
