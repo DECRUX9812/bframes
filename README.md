@@ -1,6 +1,8 @@
 # bframes
 
-**fframes, but in Blood.** A programmatic video framework — *video vibe coding* — written 100% in
+**fframes, but in Blood.** · `https://github.com/DECRUX9812/bframes`
+
+A programmatic video framework — *video vibe coding* — written 100% in
 [Blood](https://github.com/anomalyco/blood) (0.0.19), with no third-party packages, no GPU and no
 external runtime. You describe a video as a pure function `Frame -> scene tree`; bframes
 rasterises every frame itself in software and muxes raw RGB24 to H.264/AAC through `ffmpeg` (the
@@ -170,7 +172,8 @@ written to fail safely (error results or no-ops) rather than trap.
 Inspired by [fframes](https://github.com/dmtrKovalenko/fframes) by Dmitriy Kovalenko.
 Built in [Blood](https://github.com/anomalyco/blood) 0.0.19.
 
-**Companion launch — Bob, rebuilt in Blood** (`bob-blood`): the 1.16 MB 3D modelling +
-path-tracing engine ported end to end into Blood — 20 modules, 30,693 lines of Blood, 1.72 MB
-binary; 32/32 benchmark parts identical to the original, STL/OBJ byte-identical, render diff
-0.008/255. Its renders are the picture of `out/bob.mp4`.
+**Companion launch — [Bob, rebuilt in Blood](https://github.com/DECRUX9812/bob-blood)**
+(`bob-blood`): the 1.16 MB 3D modelling + path-tracing engine for AI agents ported end to end
+into Blood — 20 modules, 30,708 lines of Blood, 1.72 MB binary; 32/32 benchmark parts identical
+to the original, STL/OBJ byte-identical, render diff 0.008/255. Its Blood-rendered pictures
+are the shots of `out/bob.mp4`.

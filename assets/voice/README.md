@@ -91,6 +91,26 @@ All steps live in `work/voice/`; `cd work/voice && ./build_all.sh` rebuilds ever
    Envelope correlation with the main stem 0.91–0.94; energy sits 600–4800 Hz. They are a breathy shadow of the line
    (not an intelligible second voice) — delete the four `*_whisper.wav` files if the mix prefers the narrator alone.
 
+## Bob companion film — `bob1..bob3` (`manifest_bob.txt`)
+
+Same narrator (`male`), same `work/voice/process.py` chain, same format (48 kHz mono s16, peak −3.00 dBFS, lead ≤ 15 ms).
+Built by `work/voice/build_bob.sh` from raw takes in `work/voice/takes/bob/`; the 11 launch stems and `manifest.txt` are untouched.
+`manifest_bob.txt`: `bob1 0.90 4.06` / `bob2 18.60 3.55` / `bob3 22.25 2.46`.
+
+| stem | start s | dur s | dry speech ends abs s | audible tail ends abs s | LUFS | TTS input (= on-screen copy) | take |
+|---|---|---|---|---|---|---|---|
+| bob1 | 0.90  | 4.06 | 4.44 | 4.70 | −19.6 | Bob. A three-D modeller and path tracer — rewritten in Blood. | `bob/b1_s13` |
+| bob2 | 18.60 | 3.55 | 21.60 | 21.80 | −19.4 | One point one six megabytes. Rebuilt in Blood. | `bob/b2_s7` |
+| bob3 | 22.25 | 2.46 | 24.11 | 24.37 | −20.1 | Bob, rebuilt in Blood. | `bob/b3_s42` |
+
+- bob1 raw speech was 4.94 s (needed ≤ ~3.6 s from cue 0.90): the two phrasing pauses (0.58 s after "Bob.", 0.37 s before "rewritten") were
+  tightened to 0.12 s and the line time-compressed ×1.20 (net), ratio 3.1 / makeup 3.4 / drive 2.1 dB / limiter 0.5. Pitch −1.54 st.
+  No words were dropped. `"three-D"` was read correctly as "3D" (both oracles); `"modeller"` English spelling → "modeler"/"modeller".
+- bob2 raw 3.84 s → one 0.51 s pause tightened to 0.13 s, ×1.08; the take is naturally hot, so levelling was lightened
+  (ratio 1.0 / makeup 1.0 / no drive). "One point one six" reads as 1.16 (both oracles), "megabytes" verified (not "megabites").
+- bob3 "short, deep" (v8 treatment): pitch factor 0.895 (−1.92 st), tempo ×0.97, shelf +2.8 dB, wet 12 %, tail 0.45 s, limiter 0.48.
+- ASR re-check of the processed files: `assets/voice/asr_check_bob.txt` (whisper base.en + LFM3 omni both correct for all three).
+
 ## QA (see `work/voice/REPORT.md`, `work/voice/qa/`, `work/voice/voice_overview.png`, `voice_spectrograms.png`)
 
 - ffprobe: every stem and whisper file is `pcm_s16le · 48000 Hz · 1 ch · 16 bit`; main stems peak −3.00 dBFS, whisper −9.0 dBFS;

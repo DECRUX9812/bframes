@@ -18,8 +18,8 @@ namespace launch
 const PARTNER_NAME: str = "Bob"
 const PARTNER_LINE: str = "Bob, rebuilt in Blood."
 const PARTNER_SUB: str = "a 1.16 MB 3D modeller + path tracer, ported end to end."
-const PARTNER_URL: str = ""
-const SELF_URL: str = ""
+const PARTNER_URL: str = "github.com/DECRUX9812/bob-blood"
+const SELF_URL: str = "github.com/DECRUX9812/bframes"
 
 // --- film constants ----------------------------------------------------------
 const W: f64 = 1920.0

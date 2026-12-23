@@ -1,3 +1,1651 @@
 namespace bobfilm
 
-pub fn main() -> u8 { 0 }
+// ============================================================================
+// BOB — rebuilt in Blood · companion launch film (27.6 s, 1920x1080, 30 fps,
+// 828 frames = 30 beats of 0.92 s).
+//
+// Companion to the flagship film `out/launch.mp4`. The picture is Bob, the
+// 1.16 MB 3D modeller + path tracer ported end to end into Blood: bright
+// studio renders treated like specimens pinned in a dark blood-red gallery.
+// Acts:
+//   I   0.00 -  4.60 s  THE ENGINE     "Bob" + claim
+//   II  4.60 - 18.40 s  THE SPECIMENS  8 renders, one per 2-beat slot
+//   III 18.40 - 22.08 s THE CLAIM      tagline + verified stats
+//   IV  22.08 - 27.60 s THE HAND       dual launch end card -> tagline -> drop
+//
+// Everything is pure Blood (bframes.* + std only). Pictures are raw RGB24
+// (assets/bob/*.raw) blitted straight into the canvas; the overlay is a
+// normal scene.Node tree. This file also carries the original score
+// (bframes.audio) behind `bobfilm score`.
+// ============================================================================
+
+// --- copy / facts (patch these, then re-render) ----------------------------
+const BOB_TAGLINE: str = "Bob, rebuilt in Blood."
+const BOB_SUB: str = "a 1.16 MB 3D modeller + path tracer, ported end to end."
+const BOB_SMALL: str = "a 1.16 MB 3D modeller + path tracer for AI agents"
+const BOB_CLAIM: str = "REBUILT END TO END IN BLOOD"
+const BOB_LINE: str = "no rewrite. a rebuild — in Blood."
+const BOB_FACTS1: str = "STL · OBJ byte-identical   ·   PNG mean diff 0.008 / 255"
+const BOB_FACTS2: str = "1.72 MB binary   ·   1.68x slower than C, unthreaded, pre-alpha"
+const BOB_MODULES: str = "GEOMETRY KERNEL · PRIMITIVES · CSG · BEVEL · SHELL · SUBDIVISION · PATH TRACER · GLB"
+const STAT1: str = "30,708"
+const STAT1_LABEL: str = "LINES OF BLOOD"
+const STAT2: str = "20"
+const STAT2_LABEL: str = "MODULES"
+const STAT3: str = "32/32"
+const STAT3_LABEL: str = "BENCHMARK PARITY"
+const TAGLINE: str = "Same engine. New blood."
+const BOB_NOW: str = "BOB IS IN BLOOD NOW"
+const PARTNER: str = "bframes"
+const PARTNER_TAG: str = "fframes, but in Blood."
+const PARTNER_SUB: str = "video, written in Blood."
+const BOB_REPO: str = "~/projects/bob-blood"
+const BOB_URL: str = "github.com/DECRUX9812/bob-blood"
+const BF_URL: str = "github.com/DECRUX9812/bframes"
+const BLOOD_URL: str = "blood-lang.org"
+const LAUNCH_LINE: str = "· BOTH REPOS OUT NOW · BLOOD-LANG.ORG ·"
+const BOB_MICRO: str = "bob · written in Blood"
+
+// --- film constants ---------------------------------------------------------
+const W: f64 = 1920.0
+const H: f64 = 1080.0
+const BEAT: f64 = 0.92
+const FPS: u64 = 30
+const FRAMES: u64 = 828
+
+const T_ACT2: f64 = 4.60
+const T_ACT3: f64 = 18.40
+const T_ACT4: f64 = 22.08
+const T_TAG: f64 = 24.84
+const T_FINAL: f64 = 26.68
+
+// font atlas indices (order of the load list in load_fonts)
+const F_ANTON: u64 = 0
+const F_BRAND: u64 = 1
+const F_COND: u64 = 2
+const F_MONO: u64 = 3
+const F_ITAL: u64 = 4
+
+const SPEC_TITLE: str = "02 / THE SPECIMENS"
+
+// ============================================================================
+// palette (bframes.color hex values from the brief) + small math helpers
+// ============================================================================
+
+fn col_void(a: f64) -> bframes.color.Color { bframes.color.rgba(6, 3, 8, a) }
+fn col_coal(a: f64) -> bframes.color.Color { bframes.color.rgba(15, 10, 18, a) }
+fn col_oxblood(a: f64) -> bframes.color.Color { bframes.color.rgba(74, 10, 18, a) }
+fn col_blood(a: f64) -> bframes.color.Color { bframes.color.rgba(163, 15, 28, a) }
+fn col_arterial(a: f64) -> bframes.color.Color { bframes.color.rgba(255, 42, 60, a) }
+fn col_ember(a: f64) -> bframes.color.Color { bframes.color.rgba(255, 107, 74, a) }
+fn col_bone(a: f64) -> bframes.color.Color { bframes.color.rgba(239, 230, 216, a) }
+fn col_mist(a: f64) -> bframes.color.Color { bframes.color.rgba(138, 135, 148, a) }
+fn col_ash(a: f64) -> bframes.color.Color { bframes.color.rgba(74, 69, 82, a) }
+fn col_frost(a: f64) -> bframes.color.Color { bframes.color.rgba(207, 227, 255, a) }
+fn col_wire(a: f64) -> bframes.color.Color { bframes.color.rgba(42, 32, 41, a) }
+fn col_black(a: f64) -> bframes.color.Color { bframes.color.rgba(0, 0, 0, a) }
+
+fn sat(x: f64) -> f64 {
+    if !(x > 0.0) { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+fn frac(x: f64) -> f64 {
+    x - std.f64.floor(x)
+}
+
+fn fmin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+fn fmax(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+fn clampf(x: f64, lo: f64, hi: f64) -> f64 {
+    if !(x > lo) { if x == x { lo } else { lo } } else if x > hi { hi } else { x }
+}
+
+// eased 0..1 progress of t through the window [a, b]
+fn tw(t: f64, a: f64, b: f64, e: bframes.easing.Easing) -> f64 {
+    if b <= a {
+        if t >= b { 1.0 } else { 0.0 }
+    } else {
+        bframes.easing.ease(e, sat((t - a) / (b - a)))
+    }
+}
+
+fn tw_expo(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseOutExpo) }
+fn tw_exc(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseOutCubic) }
+fn tw_eio(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseInOutCubic) }
+fn tw_eic(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseInCubic) }
+fn tw_eob(t: f64, a: f64, b: f64) -> f64 { tw(t, a, b, .EaseOutBack) }
+
+// fade in (EaseOutCubic) over [a, a+din], hold, fade out (EaseInOutCubic) over [b, b+dout]
+fn fade_io(t: f64, a: f64, din: f64, b: f64, dout: f64) -> f64 {
+    tw_exc(t, a, a + din) * (1.0 - tw_eio(t, b, b + dout))
+}
+
+// heartbeat (lub-dub) envelope: peaks at phase 0.05 and 0.30 of every 0.92 s beat
+fn hb(t: f64) -> f64 {
+    let p = frac(t / BEAT)
+    let a = (p - 0.05) / 0.05
+    let b = (p - 0.30) / 0.05
+    std.f64.exp(0.0 - a * a) + 0.55 * std.f64.exp(0.0 - b * b)
+}
+
+fn hash01(i: u64, j: u64, salt: f64) -> f64 {
+    let v = std.f64.sin(i.to_f64() * 12.9898 + j.to_f64() * 78.233 + salt * 37.719) * 43758.5453
+    v - std.f64.floor(v)
+}
+
+// ============================================================================
+// tiny string helpers (archival index / timecode)
+// ============================================================================
+
+fn pad4(n: u64) -> str {
+    if n < 10 { "000$n" } else if n < 100 { "00$n" } else if n < 1000 { "0$n" } else { "$n" }
+}
+
+fn pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+fn timecode(frame: u64) -> str {
+    let f = frame % 30
+    let s = (frame / 30) % 60
+    let m = frame / 1800
+    "00:${pad2(m)}:${pad2(s)}:${pad2(f)}"
+}
+
+// ============================================================================
+// node helpers
+// ============================================================================
+
+fn full_rect(col: bframes.color.Color) -> bframes.scene.Node {
+    bframes.scene.rect(0.0, 0.0, W, H, col)
+}
+
+fn txt(x: f64, y: f64, s: str, font: u64, size: f64, col: bframes.color.Color, align: bframes.geom.Align, tr: f64, a: f64) -> bframes.scene.Node {
+    bframes.scene.text(x, y, s, size, col).with_font(font).aligned(align).tracked(tr).opacity(a)
+}
+
+fn left(x: f64, y: f64, s: str, font: u64, size: f64, col: bframes.color.Color, a: f64) -> bframes.scene.Node {
+    txt(x, y, s, font, size, col, .Left, 0.0, a)
+}
+
+fn mid(x: f64, y: f64, s: str, font: u64, size: f64, col: bframes.color.Color, a: f64) -> bframes.scene.Node {
+    txt(x, y, s, font, size, col, .Center, 0.0, a)
+}
+
+fn caps(x: f64, y: f64, s: str, size: f64, col: bframes.color.Color, align: bframes.geom.Align, track_em: f64, a: f64) -> bframes.scene.Node {
+    txt(x, y, s, F_COND, size, col, align, track_em * size, a)
+}
+
+fn anton(x: f64, y: f64, s: str, size: f64, col: bframes.color.Color, align: bframes.geom.Align, a: f64) -> bframes.scene.Node {
+    txt(x, y, s, F_ANTON, size, col, align, 0.0 - 0.02 * size, a)
+}
+
+fn radial_circle(cx: f64, cy: f64, r: f64, gx: f64, gy: f64, gr: f64, from: bframes.color.Color, to: bframes.color.Color) -> bframes.scene.Node {
+    let paint = bframes.canvas.Paint.Radial(bframes.canvas.RadialGrad { cx: gx - cx, cy: gy - cy, r: gr, from: from, to: to })
+    bframes.scene.circle(cx, cy, r, from).fill(paint)
+}
+
+fn glow(cx: f64, cy: f64, r: f64, from: bframes.color.Color, to: bframes.color.Color) -> bframes.scene.Node {
+    radial_circle(cx, cy, r, cx, cy, r, from, to)
+}
+
+fn radial_ellipse(cx: f64, cy: f64, rx: f64, ry: f64, deg: f64, from: bframes.color.Color, to: bframes.color.Color) -> bframes.scene.Node {
+    let paint = bframes.canvas.Paint.Radial(bframes.canvas.RadialGrad { cx: 0.0, cy: 0.0, r: rx, from: from, to: to })
+    let n = bframes.scene.ellipse(cx, cy, rx, ry, from).fill(paint)
+    n.at(bframes.geom.then(bframes.geom.translate(cx, cy), bframes.geom.then(bframes.geom.rotate(deg), bframes.geom.translate(0.0 - cx, 0.0 - cy))))
+}
+
+fn ring(cx: f64, cy: f64, r: f64, w: f64, col: bframes.color.Color) -> bframes.scene.Node {
+    let n = bframes.scene.circle(cx, cy, r, col)
+    n.paint = Option.None
+    n.stroke = Option.Some(col)
+    n.stroke_width = w
+    n
+}
+
+fn stroke_rect(x: f64, y: f64, w: f64, h: f64, rx: f64, col: bframes.color.Color, wd: f64) -> bframes.scene.Node {
+    let n = bframes.scene.round_rect(x, y, w, h, rx, col)
+    n.paint = Option.None
+    n.stroke = Option.Some(col)
+    n.stroke_width = wd
+    n
+}
+
+fn stroke_path(cmds: Vec<bframes.scene.Cmd>, col: bframes.color.Color, w: f64) -> bframes.scene.Node {
+    let n = bframes.scene.path(cmds, col)
+    n.paint = Option.None
+    n.stroke = Option.Some(col)
+    n.stroke_width = w
+    n
+}
+
+// affine: scale about pivot (px, py), then offset by (dx, dy) -- appended after the node's own transform
+fn pop(move n: bframes.scene.Node, px: f64, py: f64, s: f64, dx: f64, dy: f64) -> bframes.scene.Node {
+    let t1 = bframes.geom.translate(0.0 - px, 0.0 - py)
+    let t2 = bframes.geom.scale(s, s)
+    let t3 = bframes.geom.translate(px + dx, py + dy)
+    let tr = n.transform
+    n.at(bframes.geom.then(tr, bframes.geom.then(t1, bframes.geom.then(t2, t3))))
+}
+
+// ============================================================================
+// motifs: the Drop, drips, fog, grain, vignette, chrome, flash
+// ============================================================================
+
+fn drop_orb(cx: f64, cy: f64, r: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    if r > 6.0 {
+        g.push(ring(cx + 0.045 * r, cy + 0.055 * r, r * 0.975, fmax(0.075 * r, 1.0), col_arterial(0.55)))
+    }
+    let hi = bframes.color.mix(col_ember(1.0), col_bone(1.0), 0.22)
+    g.push(radial_circle(cx, cy, r, cx - 0.34 * r, cy - 0.40 * r, 1.68 * r, col_ember(1.0), col_oxblood(1.0)))
+    g.push(radial_circle(cx, cy, r, cx - 0.34 * r, cy - 0.40 * r, 1.12 * r, hi, col_blood(1.0)).opacity(0.0))
+    g.push(radial_circle(cx, cy, r, cx - 0.16 * r, cy - 0.18 * r, 1.42 * r, col_void(0.0), col_void(0.82)))
+    g.push(radial_ellipse(cx + 0.26 * r, cy + 0.36 * r, 0.44 * r, 0.26 * r, 32.0, col_ember(0.34), col_ember(0.0)))
+    g.push(radial_ellipse(cx - 0.36 * r, cy - 0.42 * r, 0.25 * r, 0.135 * r, 0.0 - 38.0, col_bone(0.88), col_bone(0.0)))
+    if r > 8.0 {
+        g.push(radial_circle(cx - 0.06 * r, cy - 0.60 * r, 0.075 * r, cx - 0.06 * r, cy - 0.60 * r, 0.075 * r, col_bone(0.55), col_bone(0.0)))
+    }
+    bframes.scene.group(g)
+}
+
+fn drop(cx: f64, cy: f64, r: f64, h: f64, glow_k: f64) -> bframes.scene.Node {
+    let rp = r * (1.0 + 0.055 * h)
+    let g: Vec<bframes.scene.Node> = []
+    if glow_k > 0.001 {
+        let gr = (r * 5.0 + 54.0) * (1.0 + 0.10 * h)
+        g.push(glow(cx, cy, gr, col_ember(0.20 * glow_k * (1.0 + 0.55 * h)), col_oxblood(0.0)))
+        g.push(glow(cx, cy, gr * 0.46, col_ember(0.30 * glow_k * (1.0 + 0.55 * h)), col_ember(0.0)))
+    }
+    g.push(drop_orb(cx, cy, rp))
+    bframes.scene.group(g)
+}
+
+fn drip(x: f64, y: f64, len: f64, w: f64, a: f64) -> bframes.scene.Node {
+    bframes.scene.line(x, y, x, y + len, w, col_arterial(a))
+}
+
+fn fog_layer(t: f64, k: f64, drift: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    if k <= 0.001 { return bframes.scene.group(g) }
+    let x1 = 1380.0 + 130.0 * std.f64.sin(t * 0.11 + drift)
+    let y1 = 330.0 + 46.0 * std.f64.cos(t * 0.09 + drift)
+    g.push(glow(x1, y1, 620.0, col_wire(0.42 * k), col_wire(0.0)))
+    let x2 = 420.0 + 110.0 * std.f64.cos(t * 0.08 + 1.7 + drift)
+    let y2 = 760.0 + 40.0 * std.f64.sin(t * 0.07 + 0.6 + drift)
+    g.push(glow(x2, y2, 560.0, col_oxblood(0.34 * k), col_oxblood(0.0)))
+    bframes.scene.group(g)
+}
+
+fn grain_layer(frame: u64, k: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    if k <= 0.001 { return bframes.scene.group(g) }
+    let n: u64 = 260
+    for i in 0..n {
+        let x = hash01(i, frame, 1.3) * W
+        let y = hash01(i, frame, 7.7) * H
+        let sz = if hash01(i, frame, 3.1) > 0.74 { 2.0 } else { 1.0 }
+        let a = (0.02 + 0.042 * hash01(i, frame, 9.9)) * k
+        let warm = hash01(i, frame, 5.5) > 0.45
+        let col = if warm { col_ember(a) } else { col_bone(a) }
+        g.push(bframes.scene.rect(std.f64.floor(x), std.f64.floor(y), sz, sz, col))
+    }
+    bframes.scene.group(g)
+}
+
+fn vignette_layer() -> bframes.scene.Node {
+    let paint = bframes.canvas.Paint.Radial(bframes.canvas.RadialGrad { cx: 960.0, cy: 540.0, r: 1380.0, from: col_black(0.0), to: col_black(0.78) })
+    bframes.scene.rect(0.0, 0.0, W, H, col_black(0.0)).fill(paint)
+}
+
+fn chrome(frame: u64, label: str, a: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    if a <= 0.001 { return bframes.scene.group(g) }
+    g.push(txt(96.0, 92.0, "bob", F_BRAND, 26.0, col_mist(1.0), .Left, 0.0, 0.9 * a))
+    g.push(caps(1824.0, 91.0, label, 22.0, col_mist(1.0), .Right, 0.16, 0.9 * a))
+    g.push(txt(96.0, 1000.0, "FRAME ${pad4(frame)}  ·  ${timecode(frame)}", F_MONO, 20.0, col_mist(1.0), .Left, 0.0, 0.55 * a))
+    let arm = 13.0
+    let ta = 1.0 * a
+    g.push(bframes.scene.line(96.0, 72.0, 96.0 + arm, 72.0, 1.5, col_ash(0.9 * ta)))
+    g.push(bframes.scene.line(96.0, 72.0, 96.0, 72.0 + arm, 1.5, col_ash(0.9 * ta)))
+    g.push(bframes.scene.line(1824.0, 72.0, 1824.0 - arm, 72.0, 1.5, col_ash(0.9 * ta)))
+    g.push(bframes.scene.line(1824.0, 72.0, 1824.0, 72.0 + arm, 1.5, col_ash(0.9 * ta)))
+    g.push(bframes.scene.line(96.0, 1008.0, 96.0 + arm, 1008.0, 1.5, col_ash(0.9 * ta)))
+    g.push(bframes.scene.line(96.0, 1008.0, 96.0, 1008.0 - arm, 1.5, col_ash(0.9 * ta)))
+    g.push(bframes.scene.line(1824.0, 1008.0, 1824.0 - arm, 1008.0, 1.5, col_ash(0.9 * ta)))
+    g.push(bframes.scene.line(1824.0, 1008.0, 1824.0, 1008.0 - arm, 1.5, col_ash(0.9 * ta)))
+    bframes.scene.group(g)
+}
+
+fn caption_line(cx: f64, y: f64, s: str, size: f64, col: bframes.color.Color, a: f64, rise: f64) -> bframes.scene.Node {
+    mid(cx, y + rise, s, F_ITAL, size, col, a)
+}
+
+fn add_flash(mut g: Vec<bframes.scene.Node>, t: f64, t0: f64, dur: f64, peak: f64, edge: f64, col: bframes.color.Color) {
+    if t >= t0 && t < t0 + dur {
+        let u = (t - t0) / dur
+        let a = peak * (1.0 - u) * (1.0 - u)
+        let c0 = bframes.color.with_alpha(col, a)
+        let c1 = bframes.color.with_alpha(col, a * edge)
+        let paint = bframes.canvas.Paint.Radial(bframes.canvas.RadialGrad { cx: 960.0, cy: 520.0, r: 1200.0, from: c0, to: c1 })
+        g.push(bframes.scene.rect(0.0, 0.0, W, H, c0).fill(paint))
+    }
+}
+
+// ============================================================================
+// ACT II specimen table + plate geometry
+// ============================================================================
+
+fn shot_count() -> u64 { 8 }
+
+fn shot_name(i: u64) -> str {
+    if i == 0 { "v8_engine" }
+    else if i == 1 { "studio_product" }
+    else if i == 2 { "pond" }
+    else if i == 3 { "teapot" }
+    else if i == 4 { "bicycle" }
+    else if i == 5 { "sneaker" }
+    else if i == 6 { "shader_showcase" }
+    else { "night_skyline" }
+}
+
+fn shot_title(i: u64) -> str {
+    if i == 0 { "V8 ENGINE" }
+    else if i == 1 { "STUDIO PRODUCT" }
+    else if i == 2 { "POND" }
+    else if i == 3 { "TEAPOT" }
+    else if i == 4 { "BICYCLE" }
+    else if i == 5 { "SNEAKER" }
+    else if i == 6 { "SHADER SHOWCASE" }
+    else { "NIGHT SKYLINE" }
+}
+
+fn shot_note1(i: u64) -> str {
+    if i == 0 { "primitives · booleans · bevels" }
+    else if i == 1 { "lathe · shell · chrome materials" }
+    else if i == 2 { "reflections · lily pads · rocks" }
+    else if i == 3 { "subdivision surfaces" }
+    else if i == 4 { "tubes · wheels · laced spokes" }
+    else if i == 5 { "organic forms, built from ops" }
+    else if i == 6 { "procedural materials" }
+    else { "instanced towers · lit windows" }
+}
+
+fn shot_note2(i: u64) -> str {
+    if i == 1 { "swept chrome" } else { "" }
+}
+
+fn shot_num(i: u64) -> str {
+    if i == 0 { "01" } else if i == 1 { "02" } else if i == 2 { "03" } else if i == 3 { "04" }
+    else if i == 4 { "05" } else if i == 5 { "06" } else if i == 6 { "07" } else { "08" }
+}
+
+// native picture dimensions (all 640 wide; pond is 1000x700, skyline 640x400)
+fn shot_sw(i: u64) -> u64 { if i == 2 { 1000 } else { 640 } }
+fn shot_sh(i: u64) -> u64 { if i == 2 { 700 } else if i == 7 { 400 } else { 480 } }
+
+fn shot_start(i: u64) -> f64 { T_ACT2 + 1.84 * i.to_f64() }
+fn shot_dur(i: u64) -> f64 { if i >= 7 { 0.92 } else { 1.84 } }
+
+fn shot_at(t: f64) -> u64 {
+    if t <= T_ACT2 { return 0 }
+    let k = ((t - T_ACT2) / 1.84).to_i64()
+    if k < 0 { 0 } else if k > 7 { 7 } else { k.to_u64() }
+}
+
+// base plate rect (x0, y0, w, h): left field, generous dark right column
+fn plate_base(i: u64) -> (f64, f64, f64, f64) {
+    let w: f64 = 1100.0
+    let h: f64 = 1100.0 * shot_sh(i).to_f64() / shot_sw(i).to_f64()
+    let x0: f64 = 120.0
+    let y0: f64 = 532.0 - 0.5 * h
+    let r: (f64, f64, f64, f64) = (x0, y0, w, h)
+    r
+}
+
+fn shot_zoom(i: u64, u: f64) -> f64 {
+    let grow = 1.06 - 0.06 * tw(u, 0.0, 0.44, .EaseOutCubic)
+    let push = 1.0 + 0.032 * tw(u, 0.0, shot_dur(i), .EaseInOutCubic)
+    grow * push
+}
+
+// ============================================================================
+// picture plate: raw RGB24 -> bilinear blit into the canvas
+// ============================================================================
+
+struct Pic {
+    w: u64
+    h: u64
+    data: Vec<u8>
+}
+
+fn u8c(x: f64) -> u8 {
+    let v = (x + 0.5).to_i64()
+    if v < 0 { 0u8 } else if v > 255 { 255u8 } else { v.to_u8() }
+}
+
+fn blit(mut c: bframes.canvas.Canvas, src: [u8], sw: u64, sh: u64, x0: f64, y0: f64, w: f64, h: f64, zoom: f64, alpha: f64) {
+    if alpha <= 0.0005 || zoom <= 0.0 || w < 2.0 || h < 2.0 || sw == 0 || sh == 0 { return }
+    if src.len() < sw * sh * 3 { return }
+    let cw = c.w
+    let ch = c.h
+    if cw == 0 || ch == 0 { return }
+    let ix0 = std.f64.floor(x0).to_i64()
+    let ix1 = std.f64.floor(x0 + w + 0.999).to_i64()
+    let iy0 = std.f64.floor(y0).to_i64()
+    let iy1 = std.f64.floor(y0 + h + 0.999).to_i64()
+    let cwi = cw.to_i64()
+    let chi = ch.to_i64()
+    let ax0 = if ix0 < 0 { 0u64 } else if ix0 > cwi { cw } else { ix0.to_u64() }
+    let ax1 = if ix1 < 0 { 0u64 } else if ix1 > cwi { cw } else { ix1.to_u64() }
+    let ay0 = if iy0 < 0 { 0u64 } else if iy0 > chi { ch } else { iy0.to_u64() }
+    let ay1 = if iy1 < 0 { 0u64 } else if iy1 > chi { ch } else { iy1.to_u64() }
+    if ax0 >= ax1 || ay0 >= ay1 { return }
+    let cx = x0 + 0.5 * w
+    let cy = y0 + 0.5 * h
+    let iz = 1.0 / zoom
+    let fx_sw = sw.to_f64() / w
+    let fy_sh = sh.to_f64() / h
+    let sxmax = (sw - 1).to_f64()
+    let symax = (sh - 1).to_f64()
+    let row_bytes = cw * 3
+    let y = ay0
+    while y < ay1 {
+        let py = y.to_f64() + 0.5
+        let ly_raw = (py - cy) * iz + 0.5 * h
+        let ly = clampf(ly_raw, 0.0, h)
+        let sy = clampf(ly * fy_sh - 0.5, 0.0, symax)
+        let y0i = std.f64.floor(sy).to_u64()
+        let y1i = if y0i + 1 < sh { y0i + 1 } else { y0i }
+        let wy = sy - y0i.to_f64()
+        let ddy = fmin(ly, h - ly)
+        let row0 = y0i * sw * 3
+        let row1 = y1i * sw * 3
+        let obase = y * row_bytes
+        let x = ax0
+        while x < ax1 {
+            let px = x.to_f64() + 0.5
+            let lx_raw = (px - cx) * iz + 0.5 * w
+            let lx = clampf(lx_raw, 0.0, w)
+            let sx = clampf(lx * fx_sw - 0.5, 0.0, sxmax)
+            let x0i = std.f64.floor(sx).to_u64()
+            let x1i = if x0i + 1 < sw { x0i + 1 } else { x0i }
+            let wx = sx - x0i.to_f64()
+            let a0 = row0 + x0i * 3
+            let b0 = row0 + x1i * 3
+            let a1 = row1 + x0i * 3
+            let b1 = row1 + x1i * 3
+            let r00 = src[a0].to_f64()
+            let r01 = src[b0].to_f64()
+            let r10 = src[a1].to_f64()
+            let r11 = src[b1].to_f64()
+            let g00 = src[a0 + 1].to_f64()
+            let g01 = src[b0 + 1].to_f64()
+            let g10 = src[a1 + 1].to_f64()
+            let g11 = src[b1 + 1].to_f64()
+            let b00 = src[a0 + 2].to_f64()
+            let b01 = src[b0 + 2].to_f64()
+            let b10 = src[a1 + 2].to_f64()
+            let b11 = src[b1 + 2].to_f64()
+            let r0 = r00 + (r01 - r00) * wx
+            let r1 = r10 + (r11 - r10) * wx
+            let g0 = g00 + (g01 - g00) * wx
+            let g1 = g10 + (g11 - g10) * wx
+            let b0c = b00 + (b01 - b00) * wx
+            let b1c = b10 + (b11 - b10) * wx
+            let rf = r0 + (r1 - r0) * wy
+            let gf = g0 + (g1 - g0) * wy
+            let bf = b0c + (b1c - b0c) * wy
+            // soft inner edge shade, pinned-specimen feel
+            let d = fmin(ddy, fmin(lx, w - lx))
+            let kk = sat(d * 0.0294118)
+            let shade = 0.80 + 0.20 * kk * kk * (3.0 - 2.0 * kk)
+            let rr = clampf(rf * shade, 0.0, 255.0)
+            let gg = clampf(gf * shade, 0.0, 255.0)
+            let bb = clampf(bf * shade, 0.0, 255.0)
+            let oo = obase + x * 3
+            if alpha >= 0.999 {
+                c.px.set(oo, u8c(rr))
+                c.px.set(oo + 1, u8c(gg))
+                c.px.set(oo + 2, u8c(bb))
+            } else {
+                let ia = 1.0 - alpha
+                c.px.set(oo, u8c(c.px.byte(oo).to_f64() * ia + rr * alpha))
+                c.px.set(oo + 1, u8c(c.px.byte(oo + 1).to_f64() * ia + gg * alpha))
+                c.px.set(oo + 2, u8c(c.px.byte(oo + 2).to_f64() * ia + bb * alpha))
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn draw_shot(mut c: bframes.canvas.Canvas, pics: [Pic], i: u64, u: f64, alpha: f64) {
+    if alpha <= 0.0005 || i >= pics.len() { return }
+    let (x0, y0, w, h) = plate_base(i)
+    let zoom = shot_zoom(i, u)
+    blit(mut c, pics[i].data.view_of(), pics[i].w, pics[i].h, x0, y0, w, h, zoom, alpha)
+}
+
+// Paint the Act II plate for time t (before the overlay is drawn). The outgoing
+// specimen stays at full weight while the next one crossfades in over the last
+// 0.20 s before the beat; the whole act fades to void by 18.38.
+fn plate_draw(mut c: bframes.canvas.Canvas, pics: [Pic], t: f64) {
+    if t < T_ACT2 || t >= T_ACT3 { return }
+    let fade = 1.0 - tw_eio(t, 18.00, 18.38)
+    if fade <= 0.001 { return }
+    let i = shot_at(t)
+    let t0 = shot_start(i)
+    let t1 = t0 + shot_dur(i)
+    draw_shot(mut c, pics, i, t - t0, fade)
+    if i + 1 < shot_count() && t > t1 - 0.20 {
+        let uc = sat((t - (t1 - 0.20)) / 0.20)
+        draw_shot(mut c, pics, i + 1, 0.0, fade * uc)
+    }
+}
+
+// ============================================================================
+// ACT I — THE ENGINE (0.00 - 4.60 s, beats 0-5)
+// ============================================================================
+
+fn act1(t: f64, frame: u64, fonts: [bframes.text.Font]) -> bframes.scene.Node {
+    let h = hb(t)
+    let g: Vec<bframes.scene.Node> = []
+    let out = 1.0 - tw_eio(t, 4.20, 4.58)
+    g.push(fog_layer(t, 0.55, 0.0))
+
+    // slow drips in the dark behind the title
+    let dg: Vec<bframes.scene.Node> = []
+    let dxs: [f64] = [268.0, 592.0, 1184.0, 1422.0, 1716.0]
+    let dsp: [f64] = [72.0, 104.0, 88.0, 118.0, 64.0]
+    let dln: [f64] = [64.0, 96.0, 78.0, 110.0, 58.0]
+    let dwd: [f64] = [4.0, 5.0, 3.5, 6.0, 3.5]
+    let dst: [f64] = [0.55, 0.95, 1.35, 0.75, 1.65]
+    for i in 0..5 {
+        let age = t - dst[i]
+        if age > 0.0 {
+            let y = 0.0 - dln[i] + dsp[i] * age
+            if y < H {
+                let a = 0.34 * sat(age / 0.9) * out
+                dg.push(drip(dxs[i], y, dln[i], dwd[i], a))
+            }
+        }
+    }
+    g.push(bframes.scene.group(dg))
+
+    // heartbeat glow behind the wordmark
+    let ga = tw_exc(t, 0.15, 0.85) * out
+    if ga > 0.001 {
+        g.push(glow(960.0, 436.0, 660.0 + 60.0 * h, col_oxblood(0.55 * ga * (1.0 + 0.25 * h)), col_oxblood(0.0)))
+        g.push(glow(960.0, 436.0, 310.0 + 30.0 * h, col_blood(0.36 * ga * (1.0 + 0.30 * h)), col_oxblood(0.0)))
+    }
+
+    // big "Bob" wordmark + the Drop seal, pop 1.06 -> 1.0 EaseOutExpo at 0.30
+    let a = tw_expo(t, 0.30, 0.64) * out
+    if a > 0.001 {
+        let sc = 1.06 - 0.06 * tw_expo(t, 0.30, 0.86)
+        let wb = bframes.text.measure(fonts[F_BRAND], "Bob", 230.0, 0.0)
+        let gap = 54.0
+        let r = 38.0
+        let total = r * 2.0 + gap + wb
+        let x0 = 960.0 - total * 0.5
+        let tg: Vec<bframes.scene.Node> = []
+        tg.push(drop(x0 + r, 436.0, r, h, 1.05))
+        tg.push(txt(x0 + r * 2.0 + gap, 514.0, "Bob", F_BRAND, 230.0, col_bone(1.0), .Left, 0.0, 1.0))
+        g.push(pop(bframes.scene.group(tg).opacity(a), 960.0, 440.0, sc, 0.0, 0.0))
+    }
+
+    // sub italic at 1.10
+    let sa = tw_exc(t, 1.10, 1.60) * out
+    if sa > 0.001 {
+        let rise = 16.0 * (1.0 - tw_exc(t, 1.10, 1.80))
+        g.push(txt(960.0, 634.0 + rise, BOB_SMALL, F_ITAL, 38.0, col_mist(1.0), .Center, 0.0, sa))
+    }
+
+    // rule + ember bead at 1.88
+    let hw = 300.0 * tw_expo(t, 1.88, 2.30)
+    if hw > 0.5 {
+        g.push(bframes.scene.line(960.0 - hw, 692.0, 960.0 + hw, 692.0, 1.5, col_ash(0.9)).opacity(out))
+        let da = tw_expo(t, 2.0, 2.35) * out
+        if da > 0.001 {
+            g.push(glow(960.0, 692.0, 22.0, col_ember(0.5 * da * (0.6 + 0.4 * h)), col_ember(0.0)))
+            g.push(bframes.scene.circle(960.0, 692.0, 4.0, col_ember(da)))
+        }
+    }
+
+    // caps claim at 2.02
+    let ca = tw_expo(t, 2.02, 2.40) * out
+    if ca > 0.001 {
+        let rise = 14.0 * (1.0 - tw_exc(t, 2.02, 2.70))
+        g.push(caps(960.0, 752.0 + rise, BOB_CLAIM, 30.0, col_bone(1.0), .Center, 0.26, 0.95 * ca))
+    }
+
+    g.push(chrome(frame, "01 / THE ENGINE", tw_exc(t, 0.15, 0.90) * (1.0 - 0.5 * tw_eio(t, 4.20, 4.58))))
+    bframes.scene.group(g)
+}
+
+// ============================================================================
+// ACT II — THE SPECIMENS (4.60 - 18.40 s, beats 5-20)
+// ============================================================================
+
+// border drawn in clockwise from the top-left corner
+fn frame_drawout(bx: f64, by: f64, bw: f64, bh: f64, p: f64, col: bframes.color.Color, wd: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    let len = sat(p) * 2.0 * (bw + bh)
+    if len <= 0.001 { return bframes.scene.group(g) }
+    let t1 = fmin(len, bw)
+    if t1 > 0.5 { g.push(bframes.scene.line(bx, by, bx + t1, by, wd, col)) }
+    if len > bw {
+        let t2 = fmin(len - bw, bh)
+        if t2 > 0.5 { g.push(bframes.scene.line(bx + bw, by, bx + bw, by + t2, wd, col)) }
+    }
+    if len > bw + bh {
+        let t3 = fmin(len - bw - bh, bw)
+        if t3 > 0.5 { g.push(bframes.scene.line(bx + bw, by + bh, bx + bw - t3, by + bh, wd, col)) }
+    }
+    if len > 2.0 * bw + bh {
+        let t4 = fmin(len - 2.0 * bw - bh, bh)
+        if t4 > 0.5 { g.push(bframes.scene.line(bx, by + bh, bx, by + bh - t4, wd, col)) }
+    }
+    bframes.scene.group(g)
+}
+
+// corner L ticks around a rectangle
+fn corner_ticks(bx: f64, by: f64, bw: f64, bh: f64, arm: f64, off: f64, col: bframes.color.Color, wd: f64) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    let x0 = bx - off
+    let y0 = by - off
+    let x1 = bx + bw + off
+    let y1 = by + bh + off
+    g.push(bframes.scene.line(x0 - arm, y0, x0, y0, wd, col))
+    g.push(bframes.scene.line(x0, y0 - arm, x0, y0, wd, col))
+    g.push(bframes.scene.line(x1 + arm, y0, x1, y0, wd, col))
+    g.push(bframes.scene.line(x1, y0 - arm, x1, y0, wd, col))
+    g.push(bframes.scene.line(x0 - arm, y1, x0, y1, wd, col))
+    g.push(bframes.scene.line(x0, y1 + arm, x0, y1, wd, col))
+    g.push(bframes.scene.line(x1 + arm, y1, x1, y1, wd, col))
+    g.push(bframes.scene.line(x1, y1 + arm, x1, y1, wd, col))
+    bframes.scene.group(g)
+}
+
+fn act2(t: f64, frame: u64) -> bframes.scene.Node {
+    let h = hb(t)
+    let g: Vec<bframes.scene.Node> = []
+    let fade = 1.0 - tw_eio(t, 18.00, 18.38)
+    if fade <= 0.001 { return bframes.scene.group(g) }
+
+    g.push(fog_layer(t, 0.40, 1.3))
+    g.push(glow(1520.0, 532.0, 560.0, col_oxblood(0.34 * (1.0 + 0.22 * h)), col_oxblood(0.0)))
+
+    let i = shot_at(t)
+    let t0 = shot_start(i)
+    let t1 = t0 + shot_dur(i)
+    let out_edge = 1.0 - tw_eio(t, t1 - 0.22, t1 - 0.03)
+    let (x0, y0, w, hh) = plate_base(i)
+    let px = 1284.0
+
+    // ---- frame: perimeter draw-in, outer hairline, corner ticks
+    let b_in = tw_expo(t, t0, t0 + 0.30) * out_edge
+    if b_in > 0.001 {
+        let dp = tw_eio(t, t0, t0 + 0.50)
+        let e1 = 8.0
+        g.push(frame_drawout(x0 - e1, y0 - e1, w + 2.0 * e1, hh + 2.0 * e1, dp, col_bone(0.80), 2.0).opacity(b_in))
+        let e2 = 22.0
+        g.push(stroke_rect(x0 - e2, y0 - e2, w + 2.0 * e2, hh + 2.0 * e2, 0.0, col_ash(0.65), 1.0).opacity(b_in * dp))
+        let ta = tw_expo(t, t0 + 0.28, t0 + 0.60) * out_edge
+        if ta > 0.001 {
+            g.push(corner_ticks(x0, y0, w, hh, 24.0, e1 + 5.0, col_arterial(0.90), 2.5).opacity(ta))
+        }
+    }
+
+    // ---- caption block, arrives 0.15 s after the beat
+    let cap_in = tw_exc(t, t0 + 0.15, t0 + 0.52) * out_edge
+    if cap_in > 0.001 {
+        let rise = 14.0 * (1.0 - tw_exc(t, t0 + 0.15, t0 + 0.68))
+        // specimen index + heartbeat bead
+        g.push(caps(px, 314.0 + rise, "SPECIMEN ${shot_num(i)} / 08", 22.0, col_mist(1.0), .Left, 0.26, 0.90 * cap_in))
+        g.push(glow(px - 24.0, 307.0, 22.0 + 8.0 * h, col_arterial(0.34 * cap_in * (0.6 + 0.4 * h)), col_oxblood(0.0)))
+        g.push(bframes.scene.circle(px - 24.0, 307.0, 4.0 + 1.6 * h, col_arterial(cap_in * (0.7 + 0.3 * h))))
+        // big index numeral (arterial Anton)
+        g.push(anton(px, 494.0 + rise, shot_num(i), 150.0, col_arterial(1.0), .Left, cap_in))
+        // hairline under the numeral
+        let hw = 540.0 * tw_expo(t, t0 + 0.20, t0 + 0.70)
+        if hw > 0.5 {
+            g.push(bframes.scene.line(px, 530.0, px + hw, 530.0, 1.5, col_ash(0.95)).opacity(cap_in))
+        }
+        // name in bone Anton
+        g.push(anton(px, 616.0 + rise, shot_title(i), 66.0, col_bone(1.0), .Left, cap_in))
+        // one-liner(s) in italic mist
+        g.push(txt(px, 668.0 + rise, shot_note1(i), F_ITAL, 28.0, col_mist(1.0), .Left, 0.0, cap_in))
+        let n2 = shot_note2(i)
+        if n2.len() > 0 {
+            g.push(txt(px, 704.0 + rise, n2, F_ITAL, 28.0, col_mist(1.0), .Left, 0.0, cap_in))
+        }
+        // archival footer of the panel
+        let fa = tw_exc(t, t0 + 0.32, t0 + 0.72) * out_edge
+        if fa > 0.001 {
+            g.push(caps(px, 946.0, "MODELLED + PATH TRACED IN BLOOD", 18.0, col_mist(1.0), .Left, 0.18, 0.85 * fa))
+        }
+    }
+
+    // ---- act progress rule along the bottom edge
+    let pa = tw_exc(t, T_ACT2 + 0.3, T_ACT2 + 1.0)
+    if pa > 0.001 {
+        g.push(bframes.scene.line(96.0, 1042.0, 1824.0, 1042.0, 1.0, col_wire(1.0)).opacity(0.9 * pa))
+        let prog = sat((t - T_ACT2) / (T_ACT3 - T_ACT2))
+        let hx = 96.0 + 1728.0 * prog
+        if hx > 96.5 {
+            g.push(bframes.scene.line(96.0, 1042.0, hx, 1042.0, 2.5, col_arterial(0.85)).opacity(pa))
+            g.push(glow(hx, 1042.0, 26.0, col_ember(0.50 * pa), col_ember(0.0)))
+            g.push(bframes.scene.circle(hx, 1042.0, 3.2, col_bone(0.9 * pa)))
+        }
+    }
+
+    g.push(chrome(frame, SPEC_TITLE, tw_exc(t, T_ACT2 + 0.05, T_ACT2 + 0.65) * 0.95))
+    bframes.scene.group(g).opacity(fade)
+}
+
+// ============================================================================
+// ACT III — THE CLAIM (18.40 - 22.08 s, beats 20-24)
+// ============================================================================
+
+fn act3(t: f64, frame: u64) -> bframes.scene.Node {
+    let h = hb(t)
+    let g: Vec<bframes.scene.Node> = []
+    let fin = 1.0 - tw_eio(t, 21.80, 22.05)
+    g.push(fog_layer(t, 0.50, 2.1))
+
+    // glow behind the headline, pulsing
+    let gk = tw_exc(t, T_ACT3, T_ACT3 + 0.55) * (0.75 + 0.25 * h) * fin
+    if gk > 0.001 {
+        g.push(glow(960.0, 212.0, 780.0, col_arterial(0.13 * gk), col_oxblood(0.0)))
+        g.push(glow(960.0, 212.0, 420.0, col_ember(0.11 * gk), col_ember(0.0)))
+    }
+
+    // headline: Bob, rebuilt in Blood.
+    let ha = tw_expo(t, T_ACT3 + 0.01, T_ACT3 + 0.24) * fin
+    if ha > 0.001 {
+        let sc = 1.06 - 0.06 * tw_expo(t, T_ACT3, T_ACT3 + 0.48)
+        let n = anton(960.0, 262.0, BOB_TAGLINE, 146.0, col_bone(1.0), .Center, ha)
+        g.push(pop(n, 960.0, 215.0, sc, 0.0, 0.0))
+    }
+
+    // sub at 19.32
+    let sa = tw_exc(t, 19.32, 19.80) * fin
+    if sa > 0.001 {
+        let rise = 16.0 * (1.0 - tw_exc(t, 19.32, 20.0))
+        g.push(txt(960.0, 332.0 + rise, BOB_SUB, F_ITAL, 38.0, col_mist(1.0), .Center, 0.0, sa))
+    }
+
+    // hairline under the sub
+    let hw = 420.0 * tw_expo(t, 19.40, 19.90)
+    if hw > 0.5 {
+        g.push(bframes.scene.line(960.0 - hw, 372.0, 960.0 + hw, 372.0, 1.5, col_ash(0.9)).opacity(fin))
+    }
+
+    // stats row: three big numbers on the beat (20.24, 20.40, 20.56)
+    let ns: [str] = [STAT1, STAT2, STAT3]
+    let ls: [str] = [STAT1_LABEL, STAT2_LABEL, STAT3_LABEL]
+    let xs: [f64] = [440.0, 960.0, 1480.0]
+    let ts0: [f64] = [20.24, 20.40, 20.56]
+    for k in 0..3 {
+        let a = tw_expo(t, ts0[k], ts0[k] + 0.16) * fin
+        if a > 0.001 {
+            let sc = 0.72 + 0.28 * tw_eob(t, ts0[k], ts0[k] + 0.44)
+            let n = txt(xs[k], 506.0, ns[k], F_ANTON, 104.0, col_bone(1.0), .Center, 0.0 - 0.02 * 104.0, a)
+            g.push(pop(n, xs[k], 476.0, sc, 0.0, 0.0))
+            let la = tw_exc(t, ts0[k] + 0.10, ts0[k] + 0.50) * fin
+            if la > 0.001 {
+                g.push(caps(xs[k], 556.0, ls[k], 25.0, col_mist(1.0), .Center, 0.22, 0.95 * la))
+            }
+        }
+    }
+
+    // column separators + rule under the stats
+    let sep_a = tw_expo(t, 20.30, 20.70) * fin
+    if sep_a > 0.001 {
+        g.push(bframes.scene.line(700.0, 428.0, 700.0, 556.0, 1.0, col_wire(0.9)).opacity(sep_a))
+        g.push(bframes.scene.line(1220.0, 428.0, 1220.0, 556.0, 1.0, col_wire(0.9)).opacity(sep_a))
+        let hw2 = 700.0 * tw_expo(t, 20.24, 20.80)
+        g.push(bframes.scene.line(960.0 - hw2, 590.0, 960.0 + hw2, 590.0, 1.5, col_ash(0.9)).opacity(fin))
+    }
+
+    // module list caps at 20.72
+    let ma = tw_expo(t, 20.72, 21.05) * fin
+    if ma > 0.001 {
+        let rise = 12.0 * (1.0 - tw_exc(t, 20.72, 21.20))
+        g.push(caps(960.0, 644.0 + rise, BOB_MODULES, 22.0, col_bone(1.0), .Center, 0.20, 0.90 * ma))
+    }
+
+    // frost mono line at 21.00
+    let fa = tw_expo(t, 21.00, 21.28) * fin
+    if fa > 0.001 {
+        let rise = 12.0 * (1.0 - tw_exc(t, 21.00, 21.45))
+        g.push(txt(960.0, 724.0 + rise, BOB_LINE, F_MONO, 36.0, col_frost(1.0), .Center, 0.0, 0.95 * fa))
+    }
+
+    // verified facts
+    let f1 = tw_exc(t, 21.28, 21.62) * fin
+    if f1 > 0.001 {
+        g.push(txt(960.0, 790.0, BOB_FACTS1, F_MONO, 26.0, col_mist(1.0), .Center, 0.0, 0.95 * f1))
+    }
+    let f2 = tw_exc(t, 21.42, 21.76) * fin
+    if f2 > 0.001 {
+        g.push(txt(960.0, 832.0, BOB_FACTS2, F_MONO, 24.0, col_mist(1.0), .Center, 0.0, 0.85 * f2))
+    }
+
+    g.push(chrome(frame, "03 / THE CLAIM", tw_exc(t, 18.55, 19.05) * 0.92 * fin))
+    bframes.scene.group(g)
+}
+
+// ============================================================================
+// ACT IV — THE HAND (22.08 - 27.60 s, beats 24-30)
+// ============================================================================
+
+fn rise(t: f64, ts: f64) -> (f64, f64) {
+    let a = tw_expo(t, ts, ts + 0.45)
+    let dy = 26.0 * (1.0 - tw_eob(t, ts, ts + 0.62))
+    (a, dy)
+}
+
+fn end_card(t: f64, h: f64, fonts: [bframes.text.Font]) -> bframes.scene.Node {
+    let g: Vec<bframes.scene.Node> = []
+    if t < T_ACT4 { return bframes.scene.group(g) }
+    let k = 1.0 - tw_eio(t, 24.40, 24.82)
+    if k <= 0.001 { return bframes.scene.group(g) }
+    let bgk = tw_eio(t, T_ACT4 - 0.06, T_ACT4 + 0.75) * k
+    if bgk > 0.02 {
+        g.push(glow(960.0, 420.0, 820.0, col_oxblood(0.62 * bgk), col_oxblood(0.0)))
+        g.push(glow(960.0, 420.0, 430.0, col_blood(0.20 * bgk), col_oxblood(0.0)))
+    }
+
+    // --- kicker: LAUNCHING TOGETHER
+    {
+        let r = rise(t, T_ACT4)
+        let a = r.0 * k
+        let dy = r.1
+        if a > 0.001 {
+            g.push(caps(960.0, 142.0 + dy, "LAUNCHING TOGETHER", 24.0, col_mist(1.0), .Center, 0.32, a))
+            let rw = 60.0 * tw_expo(t, T_ACT4 + 0.08, T_ACT4 + 0.64)
+            if rw > 0.5 {
+                g.push(bframes.scene.line(960.0 - 196.0 - rw, 134.0 + dy, 960.0 - 196.0, 134.0 + dy, 1.5, col_ash(0.9)).opacity(a))
+                g.push(bframes.scene.line(960.0 + 196.0, 134.0 + dy, 960.0 + 196.0 + rw, 134.0 + dy, 1.5, col_ash(0.9)).opacity(a))
+            }
+        }
+    }
+
+    // --- hero: the Drop seal + "Bob" (brand) + italic + repo
+    {
+        let r = rise(t, T_ACT4 + 0.10)
+        let a = r.0 * k
+        let dy = r.1
+        if a > 0.001 {
+            let wb = bframes.text.measure(fonts[F_BRAND], "Bob", 190.0, 0.0)
+            let gap = 44.0
+            let dr = 36.0
+            let total = dr * 2.0 + gap + wb
+            let x0 = 960.0 - total * 0.5
+            g.push(drop(x0 + dr, 276.0 + dy, dr, h, 1.05).opacity(a))
+            g.push(txt(x0 + dr * 2.0 + gap, 344.0 + dy, "Bob", F_BRAND, 190.0, col_bone(1.0), .Left, 0.0, a))
+        }
+        let r2 = rise(t, T_ACT4 + 0.20)
+        if r2.0 * k > 0.001 {
+            g.push(txt(960.0, 406.0 + r2.1, BOB_TAGLINE, F_ITAL, 34.0, col_mist(1.0), .Center, 0.0, r2.0 * k))
+        }
+        let r3 = rise(t, T_ACT4 + 0.28)
+        if r3.0 * k > 0.001 {
+            let rp = if BOB_URL.len() > 0 { BOB_URL } else { BOB_REPO }
+            g.push(txt(960.0, 446.0 + r3.1, rp, F_MONO, 23.0, col_mist(1.0), .Center, 0.0, 0.78 * r3.0 * k))
+        }
+    }
+
+    // --- divider hairline growing from the centre
+    {
+        let a = tw_expo(t, T_ACT4 + 0.36, T_ACT4 + 0.80) * k
+        let hw = 600.0 * tw_expo(t, T_ACT4 + 0.36, T_ACT4 + 1.04)
+        if a > 0.001 {
+            g.push(bframes.scene.line(960.0 - hw, 486.0, 960.0 + hw, 486.0, 1.5, col_ash(0.9)).opacity(a))
+            let da = tw_expo(t, T_ACT4 + 0.64, T_ACT4 + 0.98) * k
+            if da > 0.001 {
+                g.push(glow(960.0, 486.0, 26.0, col_ember(0.55 * da), col_ember(0.0)))
+                g.push(bframes.scene.circle(960.0, 486.0, 4.5, col_ember(da)))
+            }
+        }
+    }
+
+    // --- partner block: bframes
+    {
+        let r = rise(t, T_ACT4 + 0.44)
+        let a = r.0 * k
+        if a > 0.001 {
+            g.push(txt(960.0, 640.0 + r.1, PARTNER, F_BRAND, 150.0, col_bone(1.0), .Center, 0.0, a))
+        }
+        let r2 = rise(t, T_ACT4 + 0.54)
+        if r2.0 * k > 0.001 {
+            g.push(txt(960.0, 712.0 + r2.1, PARTNER_TAG, F_BRAND, 66.0, col_bone(0.95), .Center, 0.0 - 0.02 * 66.0, r2.0 * k))
+        }
+        let r3 = rise(t, T_ACT4 + 0.62)
+        let a3 = r3.0 * k
+        if a3 > 0.001 {
+            g.push(txt(960.0, 758.0 + r3.1, PARTNER_SUB, F_ITAL, 30.0, col_mist(1.0), .Center, 0.0, r3.0 * k))
+            let bf = if BF_URL.len() > 0 { BF_URL } else { "~/Code/bframes" }
+            g.push(txt(960.0, 798.0 + r3.1, bf, F_MONO, 23.0, col_mist(1.0), .Center, 0.0, 0.78 * a3))
+        }
+        let r4 = rise(t, T_ACT4 + 0.72)
+        if r4.0 * k > 0.001 {
+            g.push(caps(960.0, 848.0 + r4.1, BOB_NOW, 22.0, col_bone(0.9), .Center, 0.26, r4.0 * k))
+        }
+    }
+
+    // --- bottom line
+    {
+        let r = rise(t, T_ACT4 + 0.82)
+        let a = r.0 * k
+        if a > 0.001 {
+            g.push(caps(960.0, 944.0 + r.1, LAUNCH_LINE, 25.0, col_bone(1.0), .Center, 0.28, 0.90 * a))
+        }
+    }
+    bframes.scene.group(g)
+}
+
+fn act4(t: f64, frame: u64, fonts: [bframes.text.Font]) -> bframes.scene.Node {
+    let h = hb(t)
+    let g: Vec<bframes.scene.Node> = []
+    g.push(fog_layer(t, 0.42, 2.4))
+    g.push(end_card(t, h, fonts))
+
+    // tagline "Same engine. New blood." + the Drop seal, then the drop alone
+    if t >= T_TAG - 0.1 {
+        let mv = tw_eio(t, 26.16, 26.58)
+        let dy = 372.0 + (540.0 - 372.0) * mv
+        let din = tw_exc(t, T_TAG - 0.05, T_TAG + 0.35)
+        let dout = tw_eio(t, 26.74, 27.06)
+        let dr = (30.0 - 8.0 * mv) * (1.0 - 0.88 * dout)
+        let da = din * (1.0 - 0.0 * dout)
+        let gk = din * (1.0 - dout)
+        if gk > 0.001 {
+            g.push(glow(960.0, dy, 580.0, col_arterial(0.16 * gk * (1.0 + 0.5 * h)), col_oxblood(0.0)))
+            g.push(glow(960.0, dy, 310.0, col_blood(0.26 * gk * (1.0 + 0.35 * h)), col_oxblood(0.0)))
+        }
+        if da > 0.001 && dr > 0.5 {
+            g.push(drop(960.0, dy, dr, h, 1.05 * (0.4 + 0.6 * gk)).opacity(da * (1.0 - 0.85 * dout)))
+        }
+        let ta = tw_expo(t, T_TAG, T_TAG + 0.32) * (1.0 - tw_eio(t, 25.98, 26.40))
+        if ta > 0.001 {
+            g.push(glow(960.0, 522.0, 540.0, col_ember(0.11 * ta * (1.0 + 0.4 * h)), col_ember(0.0)))
+            let sc = 1.06 - 0.06 * tw_expo(t, T_TAG, T_TAG + 0.55)
+            let n = anton(960.0, 560.0, TAGLINE, 110.0, col_arterial(1.0), .Center, ta)
+            g.push(pop(n, 960.0, 522.0, sc, 0.0, 0.0))
+        }
+        let ma = fade_io(t, 25.90, 0.35, 26.42, 0.38)
+        if ma > 0.001 {
+            g.push(caps(960.0, 654.0, BOB_MICRO, 22.0, col_mist(1.0), .Center, 0.26, 0.92 * ma))
+        }
+    }
+
+    let ch_a = tw_exc(t, 22.30, 22.95) * (1.0 - 0.5 * tw_eio(t, 24.50, 24.84)) * (1.0 - tw_eio(t, 26.15, 26.85))
+    g.push(chrome(frame, "04 / THE HAND", ch_a))
+    bframes.scene.group(g)
+}
+
+// ============================================================================
+// overlay: one frame of the scene tree on top of the plate
+// ============================================================================
+
+fn overlay(f: bframes.anim.Frame, fonts: [bframes.text.Font]) -> bframes.scene.Node {
+    let t = f.seconds()
+    let frame = f.index
+    let layers: Vec<bframes.scene.Node> = []
+    if t < T_ACT2 {
+        layers.push(act1(t, frame, fonts))
+    } else if t < T_ACT3 {
+        layers.push(act2(t, frame))
+    } else if t < T_ACT4 {
+        layers.push(act3(t, frame))
+    } else {
+        layers.push(act4(t, frame, fonts))
+    }
+    layers.push(grain_layer(frame, 1.0))
+    layers.push(vignette_layer())
+    add_flash(mut layers, t, T_ACT2, 0.22, 0.10, 0.12, col_bone(1.0))
+    add_flash(mut layers, t, T_ACT3, 0.32, 0.56, 0.16, col_arterial(1.0))
+    add_flash(mut layers, t, T_ACT4, 0.28, 0.26, 0.12, col_bone(1.0))
+    add_flash(mut layers, t, T_TAG, 0.22, 0.10, 0.12, col_arterial(1.0))
+    let fo = tw_eio(t, 27.02, 27.45)
+    if fo > 0.0005 {
+        layers.push(full_rect(col_black(fo)))
+    }
+    bframes.scene.group(layers)
+}
+
+// ============================================================================
+// assets: fonts + pictures
+// ============================================================================
+
+fn film_spec() -> bframes.video.Spec {
+    bframes.video.spec(1920, 1080, 30, 828)
+}
+
+fn load_fonts() -> Vec<bframes.text.Font> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: [str] = ["assets/fonts/anton.bfont", "assets/fonts/openmono-brand.bfont", "assets/fonts/openmono-cond.bfont", "assets/fonts/openmono-kinky.bfont", "assets/fonts/openmono-kinky-italic.bfont"]
+    let out: Vec<bframes.text.Font> = Vec.with_capacity<bframes.text.Font>(8)
+    let i: u64 = 0
+    while i < paths.len() {
+        out.push(bframes.text.load(paths[i])?)
+        i += 1
+    }
+    out
+}
+
+// look a picture record up in assets/bob/bob_spec.txt: "name w h file"
+fn spec_dims(spec_text: str, name: str) -> (u64, u64, str) {
+    for raw_line in spec_text.split("\n") {
+        let line = raw_line.trim()
+        if line.len() == 0 { continue }
+        let toks: Vec<str> = Vec.with_capacity<str>(6)
+        for tk in line.split(" ") {
+            if tk.len() > 0 && toks.len() < 4 { toks.push(tk.clone()) }
+        }
+        if toks.len() >= 4 && toks[0] == name {
+            let w = std.num.parse_u64(toks[1]) ?? 0
+            let h = std.num.parse_u64(toks[2]) ?? 0
+            return (w, h, toks[3].clone())
+        }
+    }
+    (0, 0, "".clone())
+}
+
+fn load_pics() -> Vec<Pic> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let spec_text = std.sys.Fs.read_text("assets/bob/bob_spec.txt") ?? ""
+    let out: Vec<Pic> = Vec.with_capacity<Pic>(shot_count())
+    for i in 0..shot_count() {
+        let (w, h, f) = spec_dims(spec_text, shot_name(i))
+        if w == 0 || h == 0 || f.len() == 0 {
+            out.push(Pic { w: 0, h: 0, data: Vec.new<u8>() })
+        } else {
+            let data = std.sys.Fs.read("assets/bob/${f}")?
+            out.push(Pic { w: w, h: h, data: data })
+        }
+    }
+    out
+}
+
+fn render_frame(mut c: bframes.canvas.Canvas, pics: [Pic], fonts: [bframes.text.Font], f: bframes.anim.Frame) {
+    bframes.canvas.fill(mut c, col_void(1.0))
+    plate_draw(mut c, pics, f.seconds())
+    let root = overlay(f, fonts)
+    bframes.render.draw(mut c, root, fonts)
+}
+
+// ============================================================================
+// SCORE — 27.6 s, 48 kHz stereo, D minor, 0.92 s beat grid, pure Blood
+// ============================================================================
+//
+//   ACT 1  0.00- 4.60  heartbeat every beat, wind bed, D1 drone, dark Dm pad
+//                      from 1.84, one eerie bell (D6) at 1.84, riser 4.05.
+//   ACT 2  4.60-18.40  half-time pulse: soft kick every beat, claps/snare on
+//                      every 4th beat, offbeat hats, 8th-note bell arp,
+//                      pads Dm -> Eb/D -> Cm -> Dm, bass pulses, snare roll +
+//                      risers into 18.40.
+//   ACT 3 18.40-22.08  impact + warm Dm(add9) pad + choir, bell motif
+//                      D6 C6 A5 F5, confident sub on every beat, riser.
+//   ACT 4 22.08-27.60  launch chord + chime + boom + kick, warm pad, bell
+//                      answers, tagline sub+bell at 24.84, heartbeat thinning,
+//                      final thump 26.68 (post-fade), silence by 27.6.
+//
+//   Voice stems: assets/voice/manifest_bob.txt lines "name start_s dur_s",
+//   stems assets/voice/<name>.wav (+ optional <name>_whisper.wav), mixed at
+//   VOICE_GAIN with speech-gated sidechain ducking -> out/bob_audio.wav.
+//   Without stems out/bob_audio.wav == out/bob_score.wav.
+
+const RATE: u64 = 48000
+const DUR: f64 = 27.6
+const VOICE_GAIN: f64 = 2.20
+const WHISPER_GAIN: f64 = 0.35
+const DUCK_BED: f64 = 0.62
+const DUCK_OTHER: f64 = 0.36
+const DUCK_ATTACK: f64 = 0.045
+const DUCK_RELEASE: f64 = 0.35
+
+fn bt(k: u64) -> f64 { BEAT * k.to_f64() }
+fn hz(midi: i64) -> f64 { bframes.audio.midi_hz(midi) }
+
+fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+fn mix_frames(m: bframes.audio.Mix) -> u64 {
+    min_u64(min_u64(m.len, m.l.len()), m.r.len())
+}
+
+fn add_mix(mut dst: bframes.audio.Mix, src: bframes.audio.Mix) {
+    let n = min_u64(mix_frames(dst), mix_frames(src))
+    let dl = dst.l.items.slice_mut(0, n)
+    let dr = dst.r.items.slice_mut(0, n)
+    for i in 0..n {
+        dl[i] += src.l[i]
+        dr[i] += src.r[i]
+    }
+}
+
+fn pad_i2(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+fn abs_f(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+
+fn f2(x: f64) -> str {
+    let neg = x < 0.0
+    let ax = if neg { 0.0 - x } else { x }
+    let cents = (ax * 100.0 + 0.5).to_i64()
+    let s = if neg { "-" } else { "" }
+    "${s}${cents / 100}.${pad_i2(cents % 100)}"
+}
+
+fn db_str(x: f64) -> str {
+    if !(x > 1.0e-9) { return "-inf" }
+    f2(20.0 * std.f64.log10(x))
+}
+
+fn is_fin(x: f64) -> bool { x == x && x <= 1.0e300 && x >= 0.0 - 1.0e300 }
+
+// ---- bed (pads, drone, wind, arp, bass, hats, risers) ----------------------
+
+fn bed_act1(mut bed: bframes.audio.Mix) {
+    bframes.audio.add_whisper(mut bed, 0.0, 5.0, 0.160, -0.55, 470.0)
+    bframes.audio.add_whisper(mut bed, 0.0, 5.0, 0.160, 0.55, 545.0)
+    bframes.audio.add_whisper(mut bed, 0.25, 4.6, 0.090, 0.0, 235.0)
+    bframes.audio.add_tone(mut bed, 0.0, 4.9, hz(26), 0.045, bframes.audio.Wave.Sine, 4.6, 0.9)
+    bframes.audio.add_tone_pan(mut bed, 1.84, 3.1, hz(38), 0.040, bframes.audio.Wave.Triangle, 2.2, 0.9, -0.35)
+    bframes.audio.add_tone_pan(mut bed, 1.84, 3.1, hz(38) * 1.006, 0.040, bframes.audio.Wave.Triangle, 2.2, 0.9, 0.35)
+    let p1: [f64] = [hz(50), hz(57), hz(62), hz(65)]
+    bframes.audio.add_pad(mut bed, 1.84, 3.05, p1, 0.270, 1.4, 1.1, 6.0)
+    let p1b: [f64] = [hz(69)]
+    bframes.audio.add_pad(mut bed, 2.30, 2.5, p1b, 0.075, 1.2, 1.0, 5.0)
+    bframes.audio.add_riser(mut bed, 4.05, 0.58, 70.0, 160.0, 0.085)
+}
+
+fn bed_act2(mut bed: bframes.audio.Mix) {
+    bframes.audio.add_whisper(mut bed, 4.7, 13.6, 0.090, -0.6, 700.0)
+    bframes.audio.add_whisper(mut bed, 4.7, 13.6, 0.090, 0.6, 830.0)
+    bframes.audio.add_tone(mut bed, 4.6, 13.9, hz(26), 0.045, bframes.audio.Wave.Sine, 0.3, 0.5)
+    bframes.audio.add_tone_pan(mut bed, 4.6, 13.9, hz(38), 0.038, bframes.audio.Wave.Triangle, 0.4, 0.5, -0.35)
+    bframes.audio.add_tone_pan(mut bed, 4.6, 13.9, hz(38) * 1.006, 0.038, bframes.audio.Wave.Triangle, 0.4, 0.5, 0.35)
+
+    // pads: Dm -> Eb/D -> Cm -> Dm, one chord per 4 beats
+    let dm: [f64] = [hz(50), hz(57), hz(62), hz(65), hz(69)]
+    bframes.audio.add_pad(mut bed, 4.60, 3.90, dm, 0.320, 0.35, 0.9, 8.0)
+    let eb: [f64] = [hz(50), hz(55), hz(58), hz(63), hz(67), hz(70)]
+    bframes.audio.add_pad(mut bed, 8.28, 3.90, eb, 0.310, 0.45, 0.9, 8.0)
+    let cm: [f64] = [hz(48), hz(55), hz(60), hz(63), hz(67)]
+    bframes.audio.add_pad(mut bed, 11.96, 3.90, cm, 0.320, 0.45, 0.9, 8.0)
+    let dm2: [f64] = [hz(50), hz(57), hz(62), hz(65), hz(69), hz(74)]
+    bframes.audio.add_pad(mut bed, 15.64, 2.95, dm2, 0.320, 0.45, 0.9, 9.0)
+    let lift: [f64] = [hz(50), hz(57), hz(62), hz(69), hz(74), hz(77)]
+    bframes.audio.add_pad(mut bed, 17.48, 1.05, lift, 0.170, 0.6, 0.5, 7.0)
+
+    // 8th-note bell arp over D minor (28 notes, 5.52 -> 17.94)
+    let arp: [i64] = [74, 81, 77, 86, 81, 84, 77, 81, 74, 81, 77, 86, 82, 84, 81, 86, 75, 82, 79, 87, 82, 86, 79, 82, 74, 81, 77, 86]
+    for k in 0..28 {
+        let tt = 5.52 + k.to_f64() * 0.46
+        let pan = if k % 2 == 0 { 0.0 - 0.30 } else { 0.30 }
+        let amp = if k % 4 == 0 { 0.270 } else { 0.225 }
+        bframes.audio.add_bell(mut bed, tt, hz(arp[k]), 1.6, amp, pan)
+    }
+
+    // bass pulses + offbeat hats, one per beat 5..19
+    for k in 5..20 {
+        bframes.audio.add_tone(mut bed, bt(k), 0.34, hz(38), 0.085, bframes.audio.Wave.Triangle, 0.006, 0.16)
+        if k % 2 == 1 {
+            bframes.audio.add_tone(mut bed, bt(k), 0.30, hz(26), 0.070, bframes.audio.Wave.Sine, 0.008, 0.16)
+        }
+        bframes.audio.add_hat(mut bed, bt(k) + 0.46, 0.080)
+    }
+    bframes.audio.add_riser(mut bed, 16.72, 1.68, 110.0, 420.0, 0.19)
+    bframes.audio.add_riser(mut bed, 17.48, 0.92, 240.0, 960.0, 0.085)
+}
+
+fn bed_act3(mut bed: bframes.audio.Mix) {
+    bframes.audio.add_whisper(mut bed, 18.4, 4.1, 0.095, -0.6, 880.0)
+    bframes.audio.add_whisper(mut bed, 18.4, 4.1, 0.095, 0.6, 1080.0)
+    bframes.audio.add_tone(mut bed, 18.4, 4.0, hz(26), 0.085, bframes.audio.Wave.Sine, 0.3, 0.8)
+    let warm: [f64] = [hz(45), hz(50), hz(57), hz(62), hz(65), hz(69), hz(74)]
+    bframes.audio.add_pad(mut bed, 18.40, 3.95, warm, 0.340, 0.25, 1.2, 9.0)
+    let choir: [f64] = [hz(62), hz(69), hz(74), hz(76)]
+    bframes.audio.add_pad(mut bed, 18.90, 3.10, choir, 0.150, 1.0, 1.0, 14.0)
+    for k in 20..24 {
+        bframes.audio.add_tone(mut bed, bt(k), 0.42, hz(26), 0.090, bframes.audio.Wave.Sine, 0.008, 0.18)
+        bframes.audio.add_tone(mut bed, bt(k), 0.36, hz(38), 0.090, bframes.audio.Wave.Triangle, 0.006, 0.14)
+        bframes.audio.add_hat(mut bed, bt(k) + 0.46, 0.075)
+    }
+    bframes.audio.add_riser(mut bed, 21.25, 0.83, 160.0, 520.0, 0.11)
+}
+
+fn bed_act4(mut bed: bframes.audio.Mix) {
+    bframes.audio.add_whisper(mut bed, 22.2, 4.6, 0.120, -0.55, 600.0)
+    bframes.audio.add_whisper(mut bed, 22.2, 4.6, 0.120, 0.55, 740.0)
+    bframes.audio.add_whisper(mut bed, 26.2, 1.1, 0.060, 0.0, 300.0)
+    bframes.audio.add_tone(mut bed, 22.08, 4.3, hz(26), 0.085, bframes.audio.Wave.Sine, 0.5, 1.2)
+    bframes.audio.add_tone_pan(mut bed, 22.08, 4.5, hz(38), 0.038, bframes.audio.Wave.Triangle, 1.0, 1.4, -0.35)
+    bframes.audio.add_tone_pan(mut bed, 22.08, 4.5, hz(38) * 1.006, 0.038, bframes.audio.Wave.Triangle, 1.0, 1.4, 0.35)
+    let warm4: [f64] = [hz(45), hz(50), hz(53), hz(57), hz(64), hz(69)]
+    bframes.audio.add_pad(mut bed, 22.08, 4.60, warm4, 0.360, 0.35, 1.4, 9.0)
+    let launch: [f64] = [hz(57), hz(62), hz(65), hz(69), hz(76)]
+    bframes.audio.add_pad(mut bed, 22.08, 3.10, launch, 0.270, 0.18, 1.5, 10.0)
+    let choir4: [f64] = [hz(62), hz(69), hz(74), hz(76)]
+    bframes.audio.add_pad(mut bed, 22.50, 4.20, choir4, 0.150, 1.5, 1.6, 15.0)
+}
+
+fn compose_lead(mut lead: bframes.audio.Mix) {
+    // Act I: one eerie bell at 1.84 (D6)
+    bframes.audio.add_bell(mut lead, 1.84, hz(86), 3.4, 0.210, 0.20)
+
+    // Act III: descending motif D6 C6 A5 F5 (18.40, 19.32, 20.24, 21.16)
+    let motif: [i64] = [86, 84, 81, 77]
+    let mt: [f64] = [18.40, 19.32, 20.24, 21.16]
+    let ma: [f64] = [0.250, 0.215, 0.215, 0.235]
+    let mp: [f64] = [0.0 - 0.25, 0.25, 0.0 - 0.10, 0.15]
+    for k in 0..4 {
+        bframes.audio.add_bell(mut lead, mt[k], hz(motif[k]), 3.2, ma[k], mp[k])
+        bframes.audio.add_bell(mut lead, mt[k], hz(motif[k] - 12), 2.6, ma[k] * 0.42, 0.0 - mp[k])
+    }
+
+    // Act IV: launch chime at 22.08, bell answers, tagline bells at 24.84
+    bframes.audio.add_bell(mut lead, 22.08, hz(86), 4.0, 0.250, 0.0 - 0.20)
+    bframes.audio.add_bell(mut lead, 22.22, hz(93), 3.4, 0.110, 0.35)
+    bframes.audio.add_bell(mut lead, 22.36, hz(88), 3.4, 0.100, 0.0 - 0.35)
+    bframes.audio.add_bell(mut lead, 23.00, hz(81), 2.8, 0.165, 0.25)
+    bframes.audio.add_bell(mut lead, 23.92, hz(77), 2.8, 0.150, 0.0 - 0.25)
+    bframes.audio.add_bell(mut lead, 24.84, hz(86), 4.5, 0.250, 0.0 - 0.15)
+    bframes.audio.add_bell(mut lead, 24.84, hz(74), 4.0, 0.110, 0.20)
+    bframes.audio.add_bell(mut lead, 25.76, hz(81), 2.6, 0.100, 0.30)
+}
+
+fn compose_drums(mut drums: bframes.audio.Mix) {
+    // Act I: heartbeat lub-dub on every beat 0.00 .. 3.68
+    for k in 0..5 {
+        let amp = if k == 0 { 0.62 } else { 0.46 }
+        bframes.audio.add_heartbeat(mut drums, bt(k), amp)
+    }
+    // Act II: soft kick on every beat 5..19, building slightly
+    for k in 5..20 {
+        let amp = 0.52 + 0.012 * (k - 5).to_f64()
+        bframes.audio.add_kick(mut drums, bt(k), amp)
+    }
+    // sparse clap + snare on every 4th beat (7, 11, 15, 19)
+    let clb: [u64] = [7, 11, 15, 19]
+    for j in 0..4 {
+        bframes.audio.add_clap(mut drums, bt(clb[j]), 0.42)
+        bframes.audio.add_snare(mut drums, bt(clb[j]), 0.24)
+    }
+    // ghost kicks on the last 16th before every other beat
+    for k in 6..19 {
+        if k % 2 == 0 {
+            bframes.audio.add_kick(mut drums, bt(k) + 0.69, 0.26)
+        }
+    }
+    // snare roll into 18.40
+    let roll_t: [f64] = [17.48, 17.71, 17.94, 18.10, 18.22, 18.34]
+    let roll_a: [f64] = [0.11, 0.15, 0.19, 0.24, 0.30, 0.38]
+    for k in 0..6 {
+        bframes.audio.add_snare(mut drums, roll_t[k], roll_a[k])
+    }
+    // Act III: impact at 18.40 + kicks on the beats
+    bframes.audio.add_impact(mut drums, 18.40, 0.56)
+    bframes.audio.add_boom(mut drums, 18.40, 0.22)
+    bframes.audio.add_crash(mut drums, 18.40, 0.30)
+    bframes.audio.add_kick(mut drums, 18.40, 0.52)
+    let k3: [f64] = [0.42, 0.44, 0.48]
+    for k in 0..3 {
+        bframes.audio.add_kick(mut drums, bt(21 + k), k3[k])
+    }
+    // Act IV: launch at 22.08
+    bframes.audio.add_impact(mut drums, 22.08, 0.34)
+    bframes.audio.add_boom(mut drums, 22.08, 0.34)
+    bframes.audio.add_crash(mut drums, 22.08, 0.14)
+    bframes.audio.add_kick(mut drums, 22.08, 0.70)
+    // heartbeat thinning across the end card (22.08, 23.00, 23.92, 24.84, 25.76)
+    let hb4: [f64] = [0.48, 0.46, 0.44, 0.42, 0.38]
+    for k in 0..5 {
+        bframes.audio.add_heartbeat(mut drums, bt(24 + k), hb4[k])
+    }
+    // tagline beat at 24.84
+    bframes.audio.add_boom(mut drums, 24.84, 0.20)
+    bframes.audio.add_kick(mut drums, 24.84, 0.46)
+    bframes.audio.add_snare(mut drums, 24.84, 0.22)
+}
+
+fn compose_final(mut fin: bframes.audio.Mix) {
+    bframes.audio.add_kick(mut fin, 26.68, 0.46)
+    bframes.audio.add_tone(mut fin, 26.68, 0.88, hz(26), 0.21, bframes.audio.Wave.Sine, 0.012, 0.62)
+    bframes.audio.add_tone(mut fin, 26.68, 0.55, hz(38), 0.10, bframes.audio.Wave.Triangle, 0.008, 0.32)
+}
+
+// ---- voice stems + speech-gated ducking ------------------------------------
+
+struct Cue {
+    name: str
+    start: f64
+    dur: f64
+}
+
+fn parse_manifest(text: str) -> Vec<Cue> {
+    let out = Vec.with_capacity<Cue>(16)
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim()
+        if line.len() == 0 { continue }
+        if line.starts_with("#") { continue }
+        let toks = Vec.with_capacity<str>(4)
+        for tk in line.split(" ") {
+            if tk.len() > 0 && toks.len() < 3 { toks.push(tk.clone()) }
+        }
+        if toks.len() >= 3 {
+            let st = std.num.parse_f64(toks[1]) ?? (0.0 - 1.0)
+            let du = std.num.parse_f64(toks[2]) ?? 0.0
+            if st >= 0.0 && du > 0.0 && st < DUR {
+                out.push(Cue { name: toks[0].clone(), start: st, dur: du })
+            }
+        }
+    }
+    out
+}
+
+fn stem_activity(mut gate: Vec<u8>, wav: bframes.audio.WavData, start: f64, rate_f: f64) {
+    let total = gate.len()
+    if total == 0 || wav.rate == 0 || wav.len == 0 { return }
+    let wlen = min_u64(min_u64(wav.len, wav.l.len()), wav.r.len())
+    if wlen == 0 { return }
+    let hop = if wav.rate >= 1000 { wav.rate / 100 } else { 1 }
+    let win = hop * 2
+    let frames_n = wlen / hop
+    let thresh = 0.02
+    for j in 0..frames_n {
+        let a = j * hop
+        let b = min_u64(a + win, wlen)
+        let acc = 0.0
+        for i in a..b {
+            let x = 0.5 * (wav.l[i] + wav.r[i])
+            acc += x * x
+        }
+        let rms = std.f64.sqrt(acc / (b - a).to_f64())
+        if rms > thresh {
+            let tj = start + j.to_f64() * 0.01
+            let t0 = tj - 0.015
+            let t1 = tj + 0.045
+            let lo_f = if t0 < 0.0 { 0.0 } else { t0 * rate_f }
+            let hi_f = if t1 < 0.0 { 0.0 } else { t1 * rate_f }
+            let lo: u64 = if lo_f >= total.to_f64() { total } else { lo_f.to_u64() }
+            let hi: u64 = if hi_f >= total.to_f64() { total } else { hi_f.to_u64() }
+            for i in lo..hi { gate[i] = 1u8 }
+        }
+    }
+}
+
+fn duck_to_gate(mut m: bframes.audio.Mix, gate: [u8], depth: f64, attack: f64, release: f64) {
+    let n = min_u64(mix_frames(m), gate.len())
+    if n == 0 || m.rate == 0 || depth <= 0.0 { return }
+    let rate_f = m.rate.to_f64()
+    let atk = if attack > 0.0005 && is_fin(attack) { attack } else { 0.0005 }
+    let rel = if release > 0.0005 && is_fin(release) { release } else { 0.0005 }
+    let ca = 1.0 - std.f64.exp(0.0 - (1.0 / rate_f) / atk)
+    let cr = 1.0 - std.f64.exp(0.0 - (1.0 / rate_f) / rel)
+    let sl = m.l.items.slice_mut(0, n)
+    let sr = m.r.items.slice_mut(0, n)
+    loop (i: u64 = 0, env: f64 = 0.0) {
+        if i >= n { break }
+        let ne = if gate[i] != 0u8 { env + (1.0 - env) * ca } else { env - env * cr }
+        let g = 1.0 - depth * ne
+        sl[i] *= g
+        sr[i] *= g
+        continue(i + 1, ne)
+    }
+}
+
+// Slow arrangement automation on the bed bus (smoothstep between breakpoints):
+// dark in Act I, opens for the gallery, lifts the Act III claim, blooms at the
+// 22.08 launch and thins for the last breath.
+fn automate_bed(mut m: bframes.audio.Mix) {
+    let n = mix_frames(m)
+    if n == 0 || m.rate == 0 { return }
+    let rate_f = m.rate.to_f64()
+    let ts: [f64] = [0.0, 1.4, 2.8, 4.2, 5.2, 9.0, 12.0, 15.0, 17.4, 18.3, 19.2, 21.8, 22.4, 24.6, 26.2, 27.6]
+    let gs: [f64] = [1.00, 1.00, 0.62, 0.66, 0.80, 0.82, 0.84, 0.88, 0.98, 1.00, 0.86, 0.86, 1.05, 1.02, 0.80, 0.80]
+    let last = ts.len() - 1
+    let sl = m.l.items.slice_mut(0, n)
+    let sr = m.r.items.slice_mut(0, n)
+    loop (i: u64 = 0, k: u64 = 0) {
+        if i >= n { break }
+        let t = i.to_f64() / rate_f
+        let nk = if k + 1 < last && t >= ts[k + 1] { k + 1 } else { k }
+        let t0 = ts[nk]
+        let t1 = ts[nk + 1]
+        let u0 = if t1 > t0 { (t - t0) / (t1 - t0) } else { 1.0 }
+        let u = if u0 < 0.0 { 0.0 } else if u0 > 1.0 { 1.0 } else { u0 }
+        let s = u * u * (3.0 - 2.0 * u)
+        let g = gs[nk] + (gs[nk + 1] - gs[nk]) * s
+        sl[i] *= g
+        sr[i] *= g
+        continue(i + 1, nk)
+    }
+}
+
+fn run_score() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bed = bframes.audio.mix(DUR, RATE)
+    let lead = bframes.audio.mix(DUR, RATE)
+    let drums = bframes.audio.mix(DUR, RATE)
+    let fin = bframes.audio.mix(DUR, RATE)
+
+    bed_act1(mut bed)
+    bed_act2(mut bed)
+    bed_act3(mut bed)
+    bed_act4(mut bed)
+    compose_lead(mut lead)
+    bframes.audio.set_gain(mut lead, 1.50)
+    compose_drums(mut drums)
+    compose_final(mut fin)
+
+    // space: dotted-8th ping-pong + hall on the bed, 8th ping-pong + hall on bells
+    bframes.audio.add_delay(mut bed, BEAT * 0.75, 0.42, 0.24)
+    bframes.audio.add_reverb(mut bed, 0.38, 3.6)
+    bframes.audio.add_delay(mut lead, BEAT * 0.5, 0.38, 0.32)
+    bframes.audio.add_reverb(mut lead, 0.55, 4.2)
+    automate_bed(mut bed)
+
+    // master fade on the music buses; the final thump is added after it
+    bframes.audio.apply_fade(mut bed, 0.012, 26.35, 27.52)
+    bframes.audio.apply_fade(mut lead, 0.012, 26.20, 27.45)
+    bframes.audio.apply_fade(mut drums, 0.012, 26.30, 27.50)
+    bframes.audio.apply_fade(mut fin, 0.001, 27.10, 27.58)
+
+    let inst = bframes.audio.mix(DUR, RATE)
+    add_mix(mut inst, bed)
+    add_mix(mut inst, lead)
+    add_mix(mut inst, drums)
+    add_mix(mut inst, fin)
+    bframes.audio.soft_clip(mut inst, 0.86)
+    bframes.audio.normalize(mut inst, 0.94)
+
+    try { std.sys.Fs.make_dir_all("out")? } catch { _ => () }
+    bframes.audio.write_wav(inst, "out/bob_score.wav")?
+
+    // ---- voice stems (optional, auto-detected) ------------------------------
+    let voice = bframes.audio.mix(DUR, RATE)
+    let vstarts: Vec<f64> = Vec.with_capacity<f64>(16)
+    let stem_wavs: Vec<bframes.audio.WavData> = Vec.with_capacity<bframes.audio.WavData>(16)
+    let stems: u64 = 0
+    if std.sys.Fs.exists("assets/voice/manifest_bob.txt")? {
+        let txt = std.sys.Fs.read_text("assets/voice/manifest_bob.txt") ?? ""
+        for c in parse_manifest(txt) {
+            let vpath = "assets/voice/${c.name}.wav"
+            if std.sys.Fs.exists(vpath)? {
+                let w = bframes.audio.read_wav(vpath)?
+                if w.len > 0 {
+                    bframes.audio.add_wav(mut voice, w, c.start, VOICE_GAIN, 0.0)
+                    vstarts.push(c.start)
+                    stem_wavs.push(w)
+                    stems += 1
+                    let wpath = "assets/voice/${c.name}_whisper.wav"
+                    if std.sys.Fs.exists(wpath)? {
+                        let wh = bframes.audio.read_wav(wpath)?
+                        if wh.len > 0 {
+                            let wpan = if stems % 2 == 1 { 0.0 - 0.40 } else { 0.40 }
+                            bframes.audio.add_wav(mut voice, wh, c.start, WHISPER_GAIN, wpan)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let inst_peak = bframes.audio.peak(inst)
+    let inst_rms = bframes.audio.rms(inst)
+    if stems > 0 {
+        let n = mix_frames(bed)
+        let gate = Vec.with_capacity<u8>(n)
+        for _ in 0..n { gate.push(0u8) }
+        let rate_f = RATE.to_f64()
+        for k in 0..stem_wavs.len() {
+            stem_activity(mut gate, stem_wavs[k], vstarts[k], rate_f)
+        }
+        let gw: [u8] = gate.view_of()
+        duck_to_gate(mut bed, gw, DUCK_BED, DUCK_ATTACK, DUCK_RELEASE)
+        duck_to_gate(mut lead, gw, DUCK_OTHER, DUCK_ATTACK, DUCK_RELEASE)
+        duck_to_gate(mut drums, gw, DUCK_OTHER, DUCK_ATTACK, DUCK_RELEASE)
+        let audio = bframes.audio.mix(DUR, RATE)
+        add_mix(mut audio, bed)
+        add_mix(mut audio, lead)
+        add_mix(mut audio, drums)
+        add_mix(mut audio, fin)
+        add_mix(mut audio, voice)
+        bframes.audio.soft_clip(mut audio, 0.90)
+        bframes.audio.normalize(mut audio, 0.95)
+        bframes.audio.write_wav(audio, "out/bob_audio.wav")?
+        let apk = bframes.audio.peak(audio)
+        let arms = bframes.audio.rms(audio)
+        std.sys.Stdio.write_out("bob_score: 27.600 s 48000 Hz stereo | score peak ${f2(inst_peak)} rms ${db_str(inst_rms)} dBFS -> out/bob_score.wav | audio peak ${f2(apk)} rms ${db_str(arms)} dBFS | stems mixed: ${stems} -> out/bob_audio.wav\n")?
+    } else {
+        bframes.audio.write_wav(inst, "out/bob_audio.wav")?
+        std.sys.Stdio.write_out("bob_score: 27.600 s 48000 Hz stereo | peak ${f2(inst_peak)} rms ${db_str(inst_rms)} dBFS | stems mixed: 0 (instrumental) -> out/bob_score.wav + out/bob_audio.wav\n")?
+    }
+    0
+}
+
+// ============================================================================
+// CLI: info | raw <out> [start count] | still <frame> <out.ppm> | score | usage
+// ============================================================================
+
+fn arg(i: u64) -> str needs { std.sys.Env } {
+    std.sys.Env.arg(i) ?? ""
+}
+
+fn parse_u64_arg(s: str) -> Option<u64> {
+    try {
+        let v = std.num.parse_u64(s)?
+        Option.Some(v)
+    } catch {
+        _ => Option.None
+    }
+}
+
+fn io_err(where: str) -> std.sys.IoError {
+    std.sys.IoError { kind: std.sys.IoKind.Invalid, path: where.clone() }
+}
+
+fn usage_text(program: str) -> str {
+    "usage: $program <command> [args]\n  info                           print \"1920 1080 30 828\"\n  raw <out.raw>                  render every frame as raw RGB24\n  raw <out.raw> <start> <count>  render frames [start, start + count)\n  still <frame_index> <out.ppm>  render one frame as binary PPM (P6)\n  score                          write out/bob_score.wav + out/bob_audio.wav\n  usage                          show this help\n"
+}
+
+fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = arg(0)
+    if cmd == "info" {
+        std.sys.Stdio.write_out("1920 1080 30 828\n")?
+        return 0
+    }
+    if cmd == "usage" || cmd == "-h" || cmd == "--help" || cmd == "help" {
+        std.sys.Stdio.write_out(usage_text("bobfilm"))?
+        return 0
+    }
+    if cmd == "score" || cmd == "audio" {
+        return run_score()?
+    }
+    if cmd == "raw" {
+        let out_path = arg(1)
+        if out_path == "" {
+            std.sys.Stdio.eprintln("bobfilm: raw needs an output path")
+            std.sys.Stdio.eprintln(usage_text("bobfilm"))
+            fail io_err("usage")
+        }
+        let s2 = arg(2)
+        let s3 = arg(3)
+        let spec = film_spec()
+        let start: u64 = 0
+        let count: u64 = spec.frames
+        if s2 != "" || s3 != "" {
+            if s2 == "" || s3 == "" {
+                std.sys.Stdio.eprintln("bobfilm: raw <out.raw> <start> <count> needs both start and count")
+                std.sys.Stdio.eprintln(usage_text("bobfilm"))
+                fail io_err("usage")
+            }
+            let .Some(st) = parse_u64_arg(s2) else {
+                std.sys.Stdio.eprintln("bobfilm: invalid start frame '$s2'")
+                std.sys.Stdio.eprintln(usage_text("bobfilm"))
+                fail io_err("usage")
+            }
+            let .Some(ct) = parse_u64_arg(s3) else {
+                std.sys.Stdio.eprintln("bobfilm: invalid frame count '$s3'")
+                std.sys.Stdio.eprintln(usage_text("bobfilm"))
+                fail io_err("usage")
+            }
+            start = st
+            count = ct
+        }
+        let n = spec.count(start, count)
+        std.sys.Stdio.eprintln("bobfilm: rendering $n frame(s) [${start}, ${start + n}) -> $out_path")
+        let fonts = load_fonts()?
+        let pics = load_pics()?
+        let c = bframes.canvas.new(1920, 1080)
+        let fd = std.sys.Fs.open(out_path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if n == 0 { return 0 }
+        let i: u64 = 0
+        while i < n {
+            render_frame(mut c, pics, fonts, spec.frame(start + i))
+            std.sys.Fs.write_all(fd, c.px.view_of())?
+            i += 1
+        }
+        return 0
+    }
+    if cmd == "still" {
+        let farg = arg(1)
+        let outp = arg(2)
+        if farg == "" || outp == "" {
+            std.sys.Stdio.eprintln("bobfilm: still needs <frame_index> <out.ppm>")
+            std.sys.Stdio.eprintln(usage_text("bobfilm"))
+            fail io_err("usage")
+        }
+        let .Some(idx) = parse_u64_arg(farg) else {
+            std.sys.Stdio.eprintln("bobfilm: invalid frame index '$farg'")
+            std.sys.Stdio.eprintln(usage_text("bobfilm"))
+            fail io_err("usage")
+        }
+        let spec = film_spec()
+        let fi = bframes.video.clamped_frame(spec, idx)
+        std.sys.Stdio.eprintln("bobfilm: rendering still frame ${fi} -> $outp")
+        let fonts = load_fonts()?
+        let pics = load_pics()?
+        let c = bframes.canvas.new(1920, 1080)
+        render_frame(mut c, pics, fonts, spec.frame(fi))
+        bframes.canvas.write_ppm(c, outp)?
+        return 0
+    }
+    std.sys.Stdio.eprintln(usage_text("bobfilm"))
+    fail io_err("usage")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run()?
+        } catch {
+            std.sys.IoError { .. } => 1
+        }
+    }
+}
