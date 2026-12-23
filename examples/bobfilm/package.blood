@@ -1,0 +1,6 @@
+Package {
+    name: "bobfilm"
+    version: "0.1.0"
+    entry: "bobfilm.main"
+    deps: [Dep { name: "bframes", source: .Path { path: "../.." } }]
+}
